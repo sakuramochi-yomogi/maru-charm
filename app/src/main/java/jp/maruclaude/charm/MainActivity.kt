@@ -8,9 +8,11 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.app.NotificationManager
 import android.graphics.Rect
 import android.net.Uri
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
 import android.view.ViewGroup
@@ -29,6 +31,9 @@ class MainActivity : Activity() {
     private var signIn: SignInClient? = null
     private lateinit var statusView: TextView
     private lateinit var avatarView: TextView
+    private var torchView: TextView? = null
+    private var wakeView: TextView? = null
+    private var refreshBatteryLabel: (() -> Unit)? = null
     private lateinit var twoFactorBox: LinearLayout
     private var twoFactorMode = false
 
@@ -36,6 +41,8 @@ class MainActivity : Activity() {
         runOnUiThread {
             if (::statusView.isInitialized) statusView.text = "状態: ${CharmRuntime.status}"
             if (::avatarView.isInitialized) avatarView.text = CharmRuntime.avatarStatus
+            torchView?.text = CharmRuntime.torchStatus
+            wakeView?.text = CharmRuntime.wakeStatus
         }
     }
 
@@ -84,10 +91,11 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 2.2", 24f))
+        root.addView(label("まるチャーム 2.6", 24f))
         root.addView(
             label(
                 "Libero Flipの丸画面に自分のMuseアバターを表示して、タップで音声/動画通話、音量下長押しでカメラ質問ができる試作だよ。音量の短押しは通常の音量調整だよ。" +
+                    "通話中に「ライト付けて」と言うとスマホのライトも点けられるよ。" +
                     "まるガジェットとは別アプリだから、並べて使えるよ。",
                 14f,
             )
@@ -232,6 +240,144 @@ class MainActivity : Activity() {
             toast("本体を閉じて指紋認証してね。丸画面のカードをタップすると消えるよ")
         })
 
+        root.addView(label("ライト（懐中電灯）", 18f))
+        root.addView(
+            label(
+                "通話中に「ライト付けて」「ライト消して」と言うと、スマホの背面フラッシュを" +
+                    "点けたり消したりできるよ (torch.on / torch.off)。下のボタンでも試せるよ。" +
+                    "カメラ使用中は操作できないことがあるよ。",
+                14f,
+            )
+        )
+        torchView = label(CharmRuntime.torchStatus, 14f)
+        root.addView(torchView)
+        root.addView(button("ライトを点ける / 消す") {
+            val target = CharmRuntime.torchOn != true
+            try {
+                TorchController.setTorch(this, target)
+                toast(if (target) "ライトを点けたよ" else "ライトを消したよ")
+            } catch (e: Exception) {
+                toast(e.message ?: "ライトを操作できなかったよ")
+            }
+            torchView?.text = CharmRuntime.torchStatus
+        })
+
+        root.addView(label("Hey Muse（声で起動・試作）", 18f))
+        root.addView(
+            label(
+                "ONにすると「Hey Muse」と言うだけで通話が始まるよ。寝てる時に" +
+                    "「Hey Muse、ライト付けて」と続けて言えるよ。検出は端末の中だけで行って、" +
+                    "検出前の音声は外に出ないよ。ただしマイクとCPUが起き続けるから電池は減るよ。" +
+                    "デフォルトはOFFで、ONにしても充電中だけ聞き取る設定から始まるよ。" +
+                    "公式モデルの評価では、標準感度で検出率は約7割、誤反応は1時間に0.4回くらい" +
+                    " (合成音声での測定)。聞き取り中は通知と丸画面に表示が出るよ。" +
+                    "閉じたまま使うには、下の「電池の制限を外す」で制限なしにしてね" +
+                    " (端末の省電力で聞き取りが止まるのを防ぐよ)。充電中のみ設定なら" +
+                    "充電ケーブルを繋いだまま閉じてね。",
+                14f,
+            )
+        )
+        wakeView = label(CharmRuntime.wakeStatus, 14f)
+        root.addView(wakeView)
+        val wakeSettingLabel = label("", 14f)
+        fun refreshWakeSetting() {
+            wakeSettingLabel.text =
+                "いま: ${if (CharmRuntime.wakeEnabled(this)) "ON" else "OFF"}" +
+                    " / 感度=${CharmRuntime.wakeSensitivityLabel(this)}" +
+                    " / ${if (CharmRuntime.wakeChargingOnly(this)) "充電中のみ" else "常時"}"
+        }
+        refreshWakeSetting()
+        root.addView(wakeSettingLabel)
+        root.addView(button("Hey Muse ON / OFF を切り替える") {
+            val next = !CharmRuntime.wakeEnabled(this)
+            if (next && checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+                toast("先にマイクを許可してね")
+                return@button
+            }
+            CharmRuntime.setWakeEnabled(this, next)
+            refreshWakeSetting()
+            LinkForegroundService.refreshWake(this)
+            toast(if (next)
+                "Hey MuseをONにしたよ。「Hey Muse」と言ってみてね"
+            else "Hey MuseをOFFにしたよ")
+        })
+        root.addView(button("感度を切り替える（低 → 標準 → 高）") {
+            val next = (CharmRuntime.wakeSensitivity(this) + 1) % 3
+            CharmRuntime.setWakeSensitivity(this, next)
+            refreshWakeSetting()
+            LinkForegroundService.refreshWake(this)
+            toast("感度を「${CharmRuntime.wakeSensitivityLabel(this)}」にしたよ。" +
+                "高いほど拾うけど誤反応も増えるよ")
+        })
+        root.addView(button("充電中のみ / 常時を切り替える") {
+            val next = !CharmRuntime.wakeChargingOnly(this)
+            CharmRuntime.setWakeChargingOnly(this, next)
+            refreshWakeSetting()
+            LinkForegroundService.refreshWake(this)
+            toast(if (next) "充電中だけ聞き取るよ" else "常時聞き取るよ。電池に注意してね")
+        })
+        // 2.6: 閉じたまま聞き取り続けるための端末設定案内
+        val batteryLabel = label("", 14f)
+        fun refreshBattery() {
+            val pm = getSystemService(PowerManager::class.java)
+            val ignoring = pm?.isIgnoringBatteryOptimizations(packageName) == true
+            val nm = getSystemService(NotificationManager::class.java)
+            val fullScreen = if (android.os.Build.VERSION.SDK_INT >= 34) {
+                nm?.canUseFullScreenIntent() == true
+            } else {
+                true
+            }
+            batteryLabel.text =
+                "電池の制限: ${if (ignoring) "制限なしだよ (閉じたまま聞き取れるよ)" else "まだ制限ありだよ。下のボタンで制限なしにしてね"}" +
+                    "\nロック画面表示: ${if (fullScreen) "許可済みだよ" else "まだだよ。下のボタンで許可すると、検出時に丸画面がロック画面へ出るよ"}"
+        }
+        refreshBattery()
+        refreshBatteryLabel = { refreshBattery() }
+        root.addView(batteryLabel)
+        root.addView(button("電池の制限を外す（閉じたまま聞き取るため）") {
+            val pm = getSystemService(PowerManager::class.java)
+            if (pm?.isIgnoringBatteryOptimizations(packageName) == true) {
+                toast("もう制限なしだよ")
+            } else {
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                            Uri.parse("package:$packageName"),
+                        )
+                    )
+                }.onFailure {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            Uri.parse("package:$packageName"),
+                        )
+                    )
+                    toast("電池の設定で「制限なし」を選んでね")
+                }
+            }
+        })
+        root.addView(button("ロック画面表示を許可する（検出時に丸画面を出すため）") {
+            if (android.os.Build.VERSION.SDK_INT >= 34) {
+                runCatching {
+                    startActivity(
+                        Intent(
+                            Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT,
+                            Uri.parse("package:$packageName"),
+                        )
+                    )
+                    toast("まるチャームを許可して、戻ってきてね")
+                }.onFailure {
+                    toast("この端末では設定画面を開けなかったよ")
+                }
+            } else {
+                toast("このAndroidでは追加の許可はいらないよ")
+            }
+        })
+
         root.addView(label("1. SDKトークン", 18f))
         root.addView(
             label(
@@ -341,8 +487,14 @@ class MainActivity : Activity() {
         })
         root.addView(button("診断情報をコピー") {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            // 閉じたままの状態は丸画面の診断に残らないため、コピー時点の
+            // Hey Muse 環境・遷移を追記する (2.6)
+            val text = CharmRuntime.loadDiagnostics(this) +
+                "\n--- コピー時点 (2.6) ---" +
+                "\n接続状態: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
+                "\nHey Muse: ${CharmRuntime.wakeDiag(this)}"
             clipboard.setPrimaryClip(
-                ClipData.newPlainText("まるチャーム診断", CharmRuntime.loadDiagnostics(this)))
+                ClipData.newPlainText("まるチャーム診断", text))
             toast("診断情報をコピーしたよ")
         })
         root.addView(button("バッテリー設定を開く(「制限なし」がおすすめ)") {
@@ -362,6 +514,7 @@ class MainActivity : Activity() {
             )
         )
 
+        TorchController.ensureCallback(this)
         setContentView(ScrollView(this).apply { addView(root) })
         CharmRuntime.addListener(runtimeListener)
         CharmRuntime.ensureConnected(this)
@@ -405,6 +558,8 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // 電池・ロック画面表示の設定から戻ってきたら表示を更新する
+        refreshBatteryLabel?.invoke()
         if (display?.displayId != 2) CharmRuntime.ensureConnected(this)
     }
 

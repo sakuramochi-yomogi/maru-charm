@@ -31,7 +31,7 @@ sed "s|<manifest |<manifest package=\"$PKG\" |" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   --min-sdk-version 33 --target-sdk-version 35 \
-  --version-code 22 --version-name 2.2 \
+  --version-code 26 --version-name 2.6 \
   "$WORK/res.zip"
 
 echo "[3/7] AAR展開 (core + media-rtc)"
@@ -80,6 +80,16 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
                     full = os.path.join(root, name)
                     arc = os.path.relpath(full, os.path.join(work, aar))
                     z.write(full, arc)
+    # Hey Muse ウェイクワード (build-wakeword.sh で作る libmaru_wake.so)
+    jni_libs = os.path.join("app", "src", "main", "jniLibs")
+    if os.path.isdir(jni_libs):
+        for root, _dirs, files in os.walk(jni_libs):
+            for name in files:
+                if name.endswith(".so"):
+                    full = os.path.join(root, name)
+                    abi = os.path.relpath(root, jni_libs)
+                    z.write(full, f"lib/{abi}/{name}",
+                            compress_type=zipfile.ZIP_STORED)
     # ネイティブライブラリ(libmuse_opus.so等)。無圧縮で入れる
     for aar in ("aar-core", "aar-media"):
         jni_dir = os.path.join(work, aar, "jni")

@@ -22,7 +22,7 @@ import kotlinx.coroutines.launch
 
 /**
  * Phase 2/3 リアルタイム音声/動画通話。動画モードでは RealtimeVideoCall +
- * AndroidH264SurfaceDecoder でアバター映像を丸画面へ直接描く (字幕は専用サブチャットの裏購読から表示)。
+ * AndroidH264SurfaceDecoder でアバター映像を丸画面へ直接描く (字幕は来ない)。
  * echo-muse の CallCoordinator / AudioCaptureLoop 相当を丸画面向けに簡略化したもの。
  * - 通話専用の未登録接続 (withCallSession) を使うので、常駐の制御接続とは別。
  * - マイクは AndroidMic24kCapture (24kHz PCM16LE)、再生は AndroidPcm24kTrack。

@@ -1,5 +1,6 @@
 package jp.maruclaude.charm
 
+import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -47,6 +48,12 @@ class LinkForegroundService : Service() {
     private var avatarJob: Job? = null
     private var gadget: GadgetService? = null
     private val callController by lazy { CallController(this, scope) }
+    // 2.4: Hey Muse ウェイクワード。検出したら通話を始める。
+    private val wakeListener by lazy {
+        WakeWordListener(this, scope) { onWakeWordDetected() }
+    }
+    @Volatile private var lastWakeAtMs: Long = 0
+    private var wakeCallJob: Job? = null
 
     @Volatile private var stoppedByUser = false
     private var photoJob: Job? = null
@@ -72,6 +79,14 @@ class LinkForegroundService : Service() {
     override fun onCreate() {
         super.onCreate()
         registerWakeTriggers()
+        // Hey Muse の条件 (通話終了・充電開始など) を定期的に見直す。
+        // 条件を満たさない間は AudioRecord を開かないので負荷は小さい。
+        scope.launch {
+            while (isActive) {
+                if (!stoppedByUser) wakeListener.refresh()
+                delay(WAKE_REFRESH_MS)
+            }
+        }
     }
 
     /** 画面ON・ロック解除・ネットワーク復帰で、待機中なら即再接続する。 */
@@ -79,13 +94,35 @@ class LinkForegroundService : Service() {
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context?, intent: Intent?) {
                 when (intent?.action) {
-                    Intent.ACTION_SCREEN_ON ->
+                    Intent.ACTION_SCREEN_ON -> {
+                        CharmRuntime.noteWakeEvent("画面ON")
                         kickReconnect("画面が点いたので")
-                    Intent.ACTION_USER_PRESENT ->
+                        // 画面ONの瞬間に録音が無音化される端末対策で開き直す
+                        wakeListener.restart("画面ON")
+                    }
+                    Intent.ACTION_USER_PRESENT -> {
+                        CharmRuntime.noteWakeEvent("ロック解除")
                         kickReconnect("ロックが解けたので")
-                    Intent.ACTION_SCREEN_OFF ->
+                    }
+                    Intent.ACTION_SCREEN_OFF -> {
+                        CharmRuntime.noteWakeEvent("画面OFF (閉じた)")
                         // 本体を閉じた直後にも、切れていれば復帰を試みる
                         kickReconnect("画面が消えたので")
+                        // 2.6 本丸: 閉じた直後に AudioRecord を開き直す。
+                        // 画面OFFの瞬間に既存録音が止まる/無音化される
+                        // 端末でも、常駐型 (microphone) の下で新しい録音
+                        // として聞き取りを続ける。
+                        wakeListener.restart("画面OFF")
+                    }
+                    Intent.ACTION_POWER_CONNECTED -> {
+                        CharmRuntime.noteWakeEvent("充電開始")
+                        // 充電中のみ聞き取る設定の開始/停止を反映する
+                        wakeListener.refresh()
+                    }
+                    Intent.ACTION_POWER_DISCONNECTED -> {
+                        CharmRuntime.noteWakeEvent("充電終了")
+                        wakeListener.refresh()
+                    }
                 }
             }
         }
@@ -94,6 +131,8 @@ class LinkForegroundService : Service() {
                 addAction(Intent.ACTION_SCREEN_ON)
                 addAction(Intent.ACTION_USER_PRESENT)
                 addAction(Intent.ACTION_SCREEN_OFF)
+                addAction(Intent.ACTION_POWER_CONNECTED)
+                addAction(Intent.ACTION_POWER_DISCONNECTED)
             })
             wakeReceiver = receiver
         }
@@ -115,6 +154,104 @@ class LinkForegroundService : Service() {
         val cm = getSystemService(ConnectivityManager::class.java)
         networkCallback?.let { runCatching { cm?.unregisterNetworkCallback(it) } }
         networkCallback = null
+    }
+
+    /**
+     * Hey Muse を検出した。接続が安定するまで待ってから通話を始める
+     * (寝てる時に「Hey Muse、ライト付けて」と続けて言えるように、
+     * ロック解除やタップは挟まない)。誤反応の連打は8秒間引く。
+     * 通話が始まればリスナーは条件判定で止まる。
+     */
+    private fun onWakeWordDetected() {
+        val now = System.currentTimeMillis()
+        if (now - lastWakeAtMs < WAKE_THROTTLE_MS) return
+        lastWakeAtMs = now
+        if (CharmRuntime.inCall || wakeCallJob?.isActive == true) return
+        stoppedByUser = false
+        CharmRuntime.markUserStopped(this, false)
+        // 検出から通話開始まで端末を起こしておく (閉じたまま・ロック中でも
+        // 接続待ちでスリープに戻らないように)
+        acquireWakeLock()
+        showRoundScreenForWake()
+        if (job?.isActive != true) launchSession()
+        else kickReconnect("Hey Museを聞いたので")
+        wakeCallJob = scope.launch {
+            val deadline = System.currentTimeMillis() + WAKE_CONNECT_WAIT_MS
+            while (isActive &&
+                CharmRuntime.connState != CharmRuntime.ConnState.CONNECTED &&
+                System.currentTimeMillis() < deadline
+            ) {
+                delay(400)
+            }
+            if (!isActive || CharmRuntime.inCall) return@launch
+            if (CharmRuntime.connState == CharmRuntime.ConnState.CONNECTED) {
+                callController.start()
+            } else {
+                CharmRuntime.setCall(
+                    CharmRuntime.CallPhase.IDLE,
+                    "Hey Museは聞こえたけど、まだ接続できてないよ。" +
+                        "少し待ってもう一度言ってね",
+                )
+            }
+            // 通話中はリスナーを止め、終わったら再開できるよう判定し直す
+            wakeListener.refresh()
+        }
+    }
+
+    /**
+     * Hey Muse 検出時に丸画面をロック画面へ出す (2.6)。
+     * RoundCharmActivity は showWhenLocked / turnScreenOn 付き。
+     * バックグラウンドからの画面起動は制限されるため、フルスクリーン
+     * 通知 (許可があればロック画面に丸画面が出る) と直接起動の両方を
+     * 試みる。どちらも失敗しても通話自体は音声だけで進む。
+     */
+    private fun showRoundScreenForWake() {
+        val intent = Intent(this, RoundCharmActivity::class.java).apply {
+            putExtra(RoundCharmActivity.EXTRA_ROUTE, "hey-muse")
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        }
+        val options = runCatching {
+            ActivityOptions.makeBasic().setLaunchDisplayId(2).toBundle()
+        }.getOrNull()
+        // フルスクリーン通知 (ロック画面表示の正式な経路)
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    WAKE_CHANNEL, "Hey Muse検出", NotificationManager.IMPORTANCE_HIGH)
+            )
+            val fullScreen = PendingIntent.getActivity(
+                this, 1, intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                options,
+            )
+            val notification = Notification.Builder(this, WAKE_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentTitle("まるチャーム")
+                .setContentText("Hey Museを聞いたよ。話してね")
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setFullScreenIntent(fullScreen, true)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(WAKE_NOTIFICATION_ID, notification)
+            CharmRuntime.noteWakeEvent("丸画面のフルスクリーン通知を出した")
+        }.onFailure {
+            CharmRuntime.noteWakeEvent(
+                "フルスクリーン通知に失敗 (${it.javaClass.simpleName})")
+        }
+        // 直接起動も試みる (丸画面表示中・許可がある端末ではこちらが速い)
+        runCatching {
+            startActivity(intent, options)
+            CharmRuntime.noteWakeEvent("丸画面を直接起動した")
+        }.onFailure {
+            CharmRuntime.noteWakeEvent(
+                "丸画面の直接起動は止められた (${it.javaClass.simpleName})")
+        }
     }
 
     /**
@@ -227,6 +364,7 @@ class LinkForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stoppedByUser = true
+                wakeListener.stop()
                 stopLink()
                 CharmRuntime.setState(
                     CharmRuntime.ConnState.STOPPED,
@@ -276,6 +414,15 @@ class LinkForegroundService : Service() {
                 if (job?.isActive != true) launchSession()
                 else kickReconnect("写真を送るので")
                 askPhoto()
+                return START_STICKY
+            }
+            ACTION_WAKE_REFRESH -> {
+                // メイン画面で Hey Muse 設定を変えた直後に反映する
+                stoppedByUser = false
+                startForegroundCompat()
+                if (job?.isActive != true) launchSession()
+                wakeListener.refresh()
+                updateNotification(CharmRuntime.status)
                 return START_STICKY
             }
             ACTION_SYNC_AVATAR -> {
@@ -615,6 +762,7 @@ class LinkForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        wakeListener.stop()
         unregisterWakeTriggers()
         watchdogJob?.cancel()
         connectingWatchdogJob?.cancel()
@@ -635,13 +783,33 @@ class LinkForegroundService : Service() {
         manager.createNotificationChannel(
             NotificationChannel(CHANNEL, "まるチャーム接続", NotificationManager.IMPORTANCE_LOW)
         )
-        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
+        val micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) ==
             PackageManager.PERMISSION_GRANTED
-        ) {
+        var type = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+        if (micGranted) {
             type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
         }
-        startForeground(NOTIFICATION_ID, buildNotification(CharmRuntime.status), type)
+        // 2.6: microphone型が付いていないと、画面OFF/バックグラウンドで
+        // マイクが無音化され Hey Muse が反応しない。型の付与結果を診断に
+        // 残し、バックグラウンド起動で型を付けられなかった場合は
+        // specialUse だけで常駐を維持する (落とさない)。
+        try {
+            startForeground(NOTIFICATION_ID, buildNotification(CharmRuntime.status), type)
+            CharmRuntime.setWakeFgsDiag(
+                if (micGranted) "specialUse+microphone" else "specialUseのみ (マイク未許可)")
+        } catch (e: Throwable) {
+            CharmRuntime.setWakeFgsDiag(
+                "microphone型を付けられなかった (${e.javaClass.simpleName})")
+            CharmRuntime.noteWakeEvent(
+                "常駐型microphone付与に失敗 (${e.javaClass.simpleName})")
+            runCatching {
+                startForeground(
+                    NOTIFICATION_ID,
+                    buildNotification(CharmRuntime.status),
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE,
+                )
+            }
+        }
     }
 
     private fun updateNotification(text: String) {
@@ -656,15 +824,21 @@ class LinkForegroundService : Service() {
         return Notification.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
             .setContentTitle("まるチャーム")
-            .setContentText(text)
+            .setContentText(
+                if (CharmRuntime.wakeListening)
+                    "Hey Muse 聞き取り中 / $text" else text)
             .setContentIntent(open)
+            .setCategory(Notification.CATEGORY_SERVICE)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setOngoing(true)
             .build()
     }
 
     companion object {
         private const val CHANNEL = "link"
+        private const val WAKE_CHANNEL = "hey-muse"
         private const val NOTIFICATION_ID = 4204
+        private const val WAKE_NOTIFICATION_ID = 4205
         private const val AVATAR_RESYNC_MS = 10 * 60_000L
         // 再試行間隔の上限 (実質)。core内部の待機がこれを超えたら起こし直す。
         private const val MAX_WAIT_MS = 15_000L
@@ -687,6 +861,13 @@ class LinkForegroundService : Service() {
         const val ACTION_HANGUP_CALL = "jp.maruclaude.charm.HANGUP_CALL"
         const val ACTION_BARGE_IN = "jp.maruclaude.charm.BARGE_IN"
         const val ACTION_ASK_PHOTO = "jp.maruclaude.charm.ASK_PHOTO"
+        const val ACTION_WAKE_REFRESH = "jp.maruclaude.charm.WAKE_REFRESH"
+        // Hey Muse 検出の間引き (誤反応で通話を連打しない)。
+        private const val WAKE_THROTTLE_MS = 8_000L
+        // 検出後、接続が安定するまで通話開始を待つ上限。
+        private const val WAKE_CONNECT_WAIT_MS = 20_000L
+        // Hey Muse 条件の見直し間隔。
+        private const val WAKE_REFRESH_MS = 5_000L
         const val EXTRA_REASON = "reason"
 
         fun toggleCall(context: Context) {
@@ -734,6 +915,13 @@ class LinkForegroundService : Service() {
             CharmRuntime.pendingCaption = pendingCaption
             context.startForegroundService(
                 Intent(context, LinkForegroundService::class.java).setAction(ACTION_ASK_PHOTO)
+            )
+        }
+
+        fun refreshWake(context: Context) {
+            context.startForegroundService(
+                Intent(context, LinkForegroundService::class.java)
+                    .setAction(ACTION_WAKE_REFRESH)
             )
         }
 

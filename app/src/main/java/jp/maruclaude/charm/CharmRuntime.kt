@@ -1,6 +1,11 @@
 package jp.maruclaude.charm
 
+import android.app.KeyguardManager
 import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.os.BatteryManager
+import android.os.PowerManager
 import android.os.SystemClock
 import android.view.Surface
 import jp.nuits.muse.video.AndroidH264SurfaceDecoder
@@ -167,6 +172,169 @@ object CharmRuntime {
         return created
     }
 
+    // --- スマホのライト (2.3 torch.*) ---
+    /** ライトが点いているか (不明な間はnull)。実際の状態はTorchCallbackで追う。 */
+    @Volatile var torchOn: Boolean? = null; private set
+    /** ライト状態の平易な文言 (画面表示・診断用)。 */
+    @Volatile var torchStatus: String = "ライト: まだ確認してないよ"; private set
+
+    fun setTorch(on: Boolean?, status: String) {
+        torchOn = on; torchStatus = status
+        notifyListeners()
+    }
+
+    // --- Hey Muse ウェイクワード (2.4 試作) ---
+    /** デフォルトOFF。ONの間だけマイクで "Hey Muse" を聞き取る。 */
+    fun wakeEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_WAKE_ENABLED, false)
+
+    fun setWakeEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_WAKE_ENABLED, enabled).apply()
+        notifyListeners()
+    }
+
+    /** 感度 0=低 / 1=標準 / 2=高。デフォルトは標準 (公式モデルの既定)。 */
+    fun wakeSensitivity(context: Context): Int =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_WAKE_SENSITIVITY, 1).coerceIn(0, 2)
+
+    fun setWakeSensitivity(context: Context, level: Int) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_WAKE_SENSITIVITY, level.coerceIn(0, 2)).apply()
+        notifyListeners()
+    }
+
+    fun wakeSensitivityLabel(context: Context): String =
+        when (wakeSensitivity(context)) { 0 -> "低"; 2 -> "高"; else -> "標準" }
+
+    /** 充電中だけ聞き取るか。デフォルトは充電中のみ (電池配慮)。 */
+    fun wakeChargingOnly(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_WAKE_CHARGING_ONLY, true)
+
+    fun setWakeChargingOnly(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_WAKE_CHARGING_ONLY, enabled).apply()
+        notifyListeners()
+    }
+
+    /** いま実際に聞き取り中か (画面・通知の表示用)。 */
+    @Volatile var wakeListening: Boolean = false; private set
+    /** Hey Muse の平易な状態文言 (画面表示・診断用)。 */
+    @Volatile var wakeStatus: String = "Hey Muse: OFFだよ"; private set
+    /** 検出スコアの直近値とピーク (診断用。本文は含めない)。 */
+    @Volatile var wakeLastScore: Float = 0f; private set
+    @Volatile var wakePeakScore: Float = 0f; private set
+    /** 検出回数と直近の検出時刻 (診断用)。 */
+    @Volatile var wakeDetectCount: Int = 0; private set
+    @Volatile var wakeLastDetectAtMs: Long = 0; private set
+
+    fun setWakeListening(value: Boolean) {
+        if (wakeListening != value) {
+            wakeListening = value
+            noteWakeEvent(if (value) "聞き取り開始" else "聞き取り停止")
+            notifyListeners()
+        }
+    }
+
+    fun setWakeStatus(value: String) {
+        if (wakeStatus != value) {
+            wakeStatus = value
+            noteWakeEvent(value.removePrefix("Hey Muse: ").take(60))
+            notifyListeners()
+        }
+    }
+
+    // --- 2.6: 閉じたまま聞き取れない問題の切り分け用診断 ---
+    /** 聞き取り状態の遷移履歴 (時刻つき。本文・音声は含めない)。 */
+    private val wakeHistory = ArrayDeque<String>()
+    /** 常駐サービスのフォアグラウンド型 (microphone が付いているか)。 */
+    @Volatile var wakeFgsDiag: String = "まだ起動してないよ"; private set
+    /** Hey Muse 用ウェイクアップ (CPU起床維持) が保持されているか。 */
+    @Volatile var wakeLockHeld: Boolean = false; private set
+    /** システムにマイクを無音化されているか (null=不明)。 */
+    @Volatile var wakeMicSilenced: Boolean? = null; private set
+    /** AudioRecord の読み取り統計 (フレーム数・無音・エラー)。 */
+    @Volatile var wakeAudioDiag: String = "まだ開いてないよ"; private set
+
+    fun noteWakeEvent(event: String) {
+        val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.JAPAN)
+            .format(java.util.Date())
+        synchronized(wakeHistory) {
+            val entry = "$time $event"
+            if (wakeHistory.lastOrNull()?.substringAfter(' ') == event) return
+            wakeHistory.addLast(entry)
+            while (wakeHistory.size > 12) wakeHistory.removeFirst()
+        }
+    }
+
+    fun setWakeFgsDiag(value: String) { wakeFgsDiag = value }
+    fun setWakeLockHeld(value: Boolean) { wakeLockHeld = value }
+    fun setWakeMicSilenced(value: Boolean?) { wakeMicSilenced = value }
+    fun setWakeAudioDiag(value: String) { wakeAudioDiag = value }
+
+    /**
+     * 端末環境の診断 (画面ON/OFF・ロック・充電・電池最適化・省電力)。
+     * 「開いてると反応して閉じてると反応しない」の切り分け用。
+     */
+    fun wakeEnvDiag(context: Context): String {
+        val app = context.applicationContext
+        val pm = app.getSystemService(PowerManager::class.java)
+        val km = app.getSystemService(KeyguardManager::class.java)
+        val battery = app.registerReceiver(
+            null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val chargeStatus = battery?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+        val charging = chargeStatus == BatteryManager.BATTERY_STATUS_CHARGING ||
+            chargeStatus == BatteryManager.BATTERY_STATUS_FULL
+        val level = battery?.let {
+            val l = it.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+            val scale = it.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+            if (l >= 0 && scale > 0) l * 100 / scale else -1
+        } ?: -1
+        val ignoring = pm?.isIgnoringBatteryOptimizations(app.packageName)
+        return "画面=${if (pm?.isInteractive == true) "ON" else "OFF"}" +
+            " / ロック=${km?.isKeyguardLocked}" +
+            " / 充電=$charging (電池$level%)" +
+            " / 電池最適化除外=$ignoring" +
+            " / 省電力モード=${pm?.isPowerSaveMode}" +
+            " / 常駐型=$wakeFgsDiag" +
+            " / CPU起床維持=$wakeLockHeld" +
+            " / マイク無音化=$wakeMicSilenced"
+    }
+
+    fun setWakeScores(last: Float, peak: Float) {
+        wakeLastScore = last; wakePeakScore = peak
+    }
+
+    fun noteWakeDetected() {
+        wakeDetectCount++
+        wakeLastDetectAtMs = System.currentTimeMillis()
+        notifyListeners()
+    }
+
+    /** Hey Muse の診断文字列 (状態・検出回数・スコア。本文は含めない)。 */
+    fun wakeDiag(context: Context): String {
+        val last = if (wakeLastDetectAtMs == 0L) "まだないよ"
+            else "${(System.currentTimeMillis() - wakeLastDetectAtMs) / 1000}秒前"
+        return "設定=${if (wakeEnabled(context)) "ON" else "OFF"}" +
+            " / 聞き取り中=$wakeListening" +
+            " / 感度=${wakeSensitivityLabel(context)}" +
+            " / ${if (wakeChargingOnly(context)) "充電中のみ" else "常時"}" +
+            " / 検出=${wakeDetectCount}回 (直近: $last)" +
+            " / スコア 直近=${"%.2f".format(wakeLastScore)}" +
+            " ピーク=${"%.2f".format(wakePeakScore)}" +
+            " / $wakeStatus" +
+            "\nHey Muse環境: ${wakeEnvDiag(context)}" +
+            "\nHey Muse音声: $wakeAudioDiag" +
+            "\nHey Muse遷移: " +
+            synchronized(wakeHistory) {
+                if (wakeHistory.isEmpty()) "まだないよ"
+                else wakeHistory.joinToString(" → ")
+            }
+    }
+
     // --- Muse側からのお知らせ (1.1 display.card) ---
     /** display.cardで届いた短いお知らせ。丸画面の下部カードに表示する。 */
     @Volatile var noticeText: String = ""; private set
@@ -290,14 +458,17 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "2.2",
+            version = "2.6",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
                 "公式アバター同期による自分のアバター表示、丸画面タップでのリアルタイム音声/動画通話、カメラで見せながら質問を行います。" +
                 "調べ物や作業が終わったら display.card で丸画面に短いお知らせを出してください (空文字で消去)。" +
                 "音楽は media.play / media.pause / media.next / media.previous / media.now_playing で操作できます" +
-                " (再生中のプレイヤーがあるときだけ。プレイヤーの起動はできません)。",
+                " (再生中のプレイヤーがあるときだけ。プレイヤーの起動はできません)。" +
+                "スマホのライト (背面フラッシュ) は torch.on で点灯、torch.off で消灯、" +
+                "torch.status で状態確認ができます。「ライト付けて」「懐中電灯を消して」のような" +
+                "頼まれ方をしたら、このコマンドを使ってください。カメラ使用中は失敗することがあります。",
         )
     }
 
@@ -365,4 +536,7 @@ object CharmRuntime {
     private const val KEY_LIVE_ZOOM = "live_video_zoom_level"
     private const val KEY_HALF_DUPLEX = "call_half_duplex"
     private const val KEY_PHOTO_TTS = "photo_reply_tts"
+    private const val KEY_WAKE_ENABLED = "wake_word_enabled"
+    private const val KEY_WAKE_SENSITIVITY = "wake_word_sensitivity"
+    private const val KEY_WAKE_CHARGING_ONLY = "wake_word_charging_only"
 }

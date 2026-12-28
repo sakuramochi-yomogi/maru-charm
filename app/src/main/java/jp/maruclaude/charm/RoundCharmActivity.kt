@@ -159,6 +159,7 @@ class RoundCharmActivity : Activity() {
     private lateinit var photoReplyView: TextView
     private lateinit var noticeView: TextView
     private lateinit var backButton: TextView
+    private lateinit var torchButton: TextView
     private lateinit var retryButton: TextView
     private lateinit var heardView: TextView
     private lateinit var micView: TextView
@@ -181,6 +182,10 @@ class RoundCharmActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // 2.6: Hey Muse 検出時にロック画面の上へ丸画面を出し、画面も点ける
+        // (マニフェストの showWhenLocked / turnScreenOn と二重に指定する)
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
         launchRoute = intent?.getStringExtra(EXTRA_ROUTE) ?: "direct"
         // 小さいウィンドウ表示に引きずられないよう全画面を明示する。
         // (0.5まるガジェットで問題になった setDecorFitsSystemWindows(false) は使わない)
@@ -488,6 +493,33 @@ class RoundCharmActivity : Activity() {
         }
         root.addView(backButton)
 
+        // ライトボタン (2.3)。待機画面の上部に小さく出す。タップで点灯/消灯。
+        // 写真UI表示中は戻るボタンと重なるので隠す。
+        torchButton = TextView(this).apply {
+            text = "ライト"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(26, 10, 26, 10)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(160, 0, 0, 0))
+                cornerRadius = 40f
+                setStroke(3, Color.WHITE)
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply { topMargin = 34 }
+            setOnClickListener {
+                vibrateShort()
+                val target = CharmRuntime.torchOn != true
+                runCatching { TorchController.setTorch(this@RoundCharmActivity, target) }
+                refresh()
+            }
+        }
+        root.addView(torchButton)
+
         // 写真送信の再試行ボタン (失敗時のみ)
         retryButton = TextView(this).apply {
             text = "もう一度送る"
@@ -641,6 +673,8 @@ class RoundCharmActivity : Activity() {
                 CharmRuntime.photoStatus.isNotEmpty() -> CharmRuntime.photoStatus
                 CharmRuntime.noticeText.isNotEmpty() -> "タップでお知らせを消す"
                 CharmRuntime.callStatus.isNotEmpty() -> CharmRuntime.callStatus
+                CharmRuntime.wakeListening ->
+                    "Hey Muse 聞き取り中 / タップで話す"
                 else -> "タップで話す / 音量下長押しでカメラ"
             }
             callStatusView.text = label
@@ -674,6 +708,13 @@ class RoundCharmActivity : Activity() {
             val photoUi = cameraMode != CameraMode.OFF || CharmRuntime.photoBusy ||
                 CharmRuntime.photoFailed || CharmRuntime.photoReply.isNotEmpty()
             backButton.visibility = if (photoUi) View.VISIBLE else View.GONE
+            if (::torchButton.isInitialized) {
+                val torchOn = CharmRuntime.torchOn == true
+                torchButton.text = if (torchOn) "ライト 点いてる" else "ライト"
+                torchButton.setTextColor(
+                    if (torchOn) Color.rgb(255, 220, 90) else Color.WHITE)
+                torchButton.visibility = if (photoUi) View.GONE else View.VISIBLE
+            }
             retryButton.visibility =
                 if (CharmRuntime.photoFailed && !CharmRuntime.photoBusy)
                     View.VISIBLE else View.GONE
@@ -1234,7 +1275,7 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 2.2")
+                appendLine("まるチャーム診断 2.6")
                 appendLine("起動経路: $launchRoute")
                 appendLine("displayId: ${d?.displayId}")
                 appendLine("display rotation: ${d?.rotation}")
@@ -1292,6 +1333,8 @@ class RoundCharmActivity : Activity() {
                     " / マイク音量: ${"%.2f".format(CharmRuntime.micLevel)}" +
                     " 声検知: ${CharmRuntime.micActive}")
                 appendLine("通話の二重方式: ${if (CharmRuntime.halfDuplexEnabled(this@RoundCharmActivity)) "半二重" else "全二重"}")
+                appendLine("ライト: ${CharmRuntime.torchStatus}")
+                appendLine("Hey Muse: ${CharmRuntime.wakeDiag(this@RoundCharmActivity)}")
                 appendLine("お知らせ: ${if (CharmRuntime.noticeText.isNotEmpty()) "表示中" else "なし"}" +
                     " / 音楽連携の通知アクセス: ${CharmCommands.hasMediaAccess(this@RoundCharmActivity)}")
                 appendLine("Android: ${android.os.Build.VERSION.RELEASE} " +
