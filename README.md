@@ -313,6 +313,13 @@ deps の SHA-256:
 署名は新規 debug 鍵（`debug.keystore`、プロジェクト直下に保持）。
 公開ZIP等には含めないでください。鍵を変えると上書きインストールできなくなります。
 
+GitHub Actions の APK は、Secrets に登録した同じ鍵で固定署名します
+（鍵ファイル自体はリポジトリに入れません）。使う Secret 名は
+`MARU_CHARM_KEYSTORE_BASE64` / `MARU_CHARM_KEYSTORE_PASSWORD` /
+`MARU_CHARM_KEY_ALIAS` / `MARU_CHARM_KEY_PASSWORD` の4つです。
+Secret が無い環境（フォークからの PR 等）では一時的なデバッグ署名に
+フォールバックします。
+
 ## 公開前の注意
 
 - 認証経路 (`/auth/*`・`/device_token/mint` を使うサインイン) は公式 SDK の
