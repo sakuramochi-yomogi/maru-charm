@@ -17,8 +17,8 @@ android {
         applicationId = "jp.maruclaude.charm"
         minSdk = 33
         targetSdk = 35
-        versionCode = 55
-        versionName = "5.5"
+        versionCode = 57
+        versionName = "5.7"
 
         // 5.2: Vosk のネイティブライブラリは arm 系だけ入れる
         ndk {

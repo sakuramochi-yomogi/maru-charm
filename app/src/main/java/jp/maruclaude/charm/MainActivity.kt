@@ -160,7 +160,7 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 5.5", 24f))
+        root.addView(label("まるチャーム 5.7", 24f))
         root.addView(
             label(
                 "Libero Flipの丸画面に自分のMuseアバターを表示して、タップで音声/動画通話、音量下長押しでカメラ質問ができる試作だよ。音量の短押しは通常の音量調整だよ。" +
@@ -432,7 +432,16 @@ class MainActivity : Activity() {
             }
             batteryLabel.text =
                 "電池の制限: ${if (ignoring) "制限なしだよ (閉じたまま聞き取れるよ)" else "まだ制限ありだよ。下のボタンで制限なしにしてね"}" +
-                    "\nロック画面表示: ${if (fullScreen) "許可済みだよ" else "まだだよ。下のボタンで許可すると、検出時に丸画面がロック画面へ出るよ"}"
+                    // 5.6: 未許可だと閉じた消灯・ロック状態から丸画面
+                    // (音声カメラ含む) が前面に出られないことを明記
+                    "\nロック画面表示 (フルスクリーン通知): " +
+                    if (fullScreen) {
+                        "許可済みだよ (閉じた状態でも丸画面が出るよ)"
+                    } else {
+                        "⚠ 未許可だよ。このままだと閉じた消灯・ロック状態では" +
+                            "丸画面が出られず、音声カメラも起動しないよ。" +
+                            "下のボタンで許可してね"
+                    }
         }
         refreshBattery()
         refreshBatteryLabel = { refreshBattery() }
@@ -460,8 +469,10 @@ class MainActivity : Activity() {
                 }
             }
         })
-        root.addView(button("ロック画面表示を許可する（検出時に丸画面を出すため）") {
-            if (android.os.Build.VERSION.SDK_INT >= 34) {
+        root.addView(button("ロック画面表示を許可する（閉じた状態で丸画面・カメラを出すため）") {
+            if (CharmRuntime.canUseFullScreenIntent(this)) {
+                toast("もう許可済みだよ")
+            } else if (android.os.Build.VERSION.SDK_INT >= 34) {
                 runCatching {
                     startActivity(
                         Intent(
@@ -723,7 +734,7 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 5.5" +
+                appendLine("まるチャーム診断 5.7" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
                     // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
@@ -741,6 +752,9 @@ class MainActivity : Activity() {
                 appendLine("Hey Muse: " +
                     CharmRuntime.wakeDiag(this@MainActivity, detailed = detailed))
                 appendLine(CharmRuntime.lStandDiag(this@MainActivity))
+                // 5.7: 時計のまま/四角枠/カメラ未受取の切り分け
+                appendLine("丸画面起動: ${CharmRuntime.roundLaunchDiag}" +
+                    " / カメラ依頼: ${CharmRuntime.pendingLocalCameraDiag()}")
                 appendLine(lStandAvatarView?.diagText()
                     ?: "L字表示: 生成できてないよ" +
                         (lStandBuildError?.let { " (理由: $it)" } ?: ""))
@@ -1150,9 +1164,46 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 5.7: メイン画面が丸サブ画面 (displayId=2) へ移されていたら
+     * 丸画面へ転送する。本体を閉じると前面タスクがサブ画面へ
+     * 移ることがあり、L字表示の四角枠が丸画面に残って見えた
+     * (5.6実機)。onCreate だけでなく前面復帰でも判定する。
+     * 転送したら true。
+     */
+    private var transferredToRound = false
+
+    private fun transferToRoundIfOnSubDisplay(): Boolean {
+        if (display?.displayId != 2 || transferredToRound) return false
+        transferredToRound = true
+        // L字表示の残像を消してから転送する
+        if (lStandActive) exitLStandMode(manual = false)
+        lStandRoot?.visibility = View.GONE
+        normalScroll?.visibility = View.VISIBLE
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        CharmRuntime.setLStandState(false, currentHingeAngle, null)
+        CharmRuntime.setRoundLaunchDiag(
+            "メイン画面がサブ画面へ移されていたので丸画面へ転送した")
+        CharmRuntime.noteWakeEvent("メイン画面を丸画面へ転送した (四角枠対策)")
+        startActivity(Intent(this, RoundCharmActivity::class.java).apply {
+            putExtra(RoundCharmActivity.EXTRA_ROUTE, "main/display2-transfer")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        }, RoundCharmActivity.roundLaunchOptions().toBundle())
+        finish()
+        return true
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) transferToRoundIfOnSubDisplay()
+    }
+
     override fun onResume() {
         super.onResume()
+        if (transferToRoundIfOnSubDisplay()) return
         mainResumed = true
+        CharmRuntime.setMainResumed(true)
         // 電池・ロック画面表示の設定から戻ってきたら表示を更新する
         refreshBatteryLabel?.invoke()
         if (display?.displayId != 2) {
@@ -1164,6 +1215,9 @@ class MainActivity : Activity() {
                 exitLStandMode(manual = false)
             } else if (lStandActive) {
                 // 4.6: onPauseで下ろした表示中フラグを戻す
+                // 5.7: onPauseで隠したL字表示も戻す (メイン画面のみ)
+                lStandRoot?.visibility = View.VISIBLE
+                normalScroll?.visibility = View.GONE
                 CharmRuntime.setLStandState(true, currentHingeAngle, null)
                 lStandAvatarView?.start()
             }
@@ -1172,6 +1226,14 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         mainResumed = false
+        CharmRuntime.setMainResumed(false)
+        // 5.7: 前面でない間はL字表示 (四角枠) を隠す。本体を閉じて
+        // タスクがサブ画面へ移っても四角枠が残らないようにする。
+        // 開き直したとき onResume で戻す。
+        if (lStandActive) {
+            lStandRoot?.visibility = View.GONE
+            normalScroll?.visibility = View.VISIBLE
+        }
         // 前面でない間は開閉角度の監視を必ず止める (WakeLockも使わない)
         unregisterHingeSensor()
         lStandCandidateSinceMs = 0L
@@ -1188,6 +1250,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         mainResumed = false
+        CharmRuntime.setMainResumed(false)
         unregisterHingeSensor()
         mainHandler.removeCallbacks(lStandCandidateCheck)
         lStandAvatarView?.stop()

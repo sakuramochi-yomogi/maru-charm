@@ -1,6 +1,5 @@
 package jp.maruclaude.charm
 
-import android.app.ActivityOptions
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -14,6 +13,7 @@ import android.hardware.camera2.CameraManager
 import android.media.MediaMetadata
 import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
+import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -203,9 +203,10 @@ object CharmCommands {
                     // ロック中は指紋認証の後ろに回ることがあるが、バイブで気付ける。
                     val intent = Intent(app, RoundCharmActivity::class.java)
                         .putExtra(RoundCharmActivity.EXTRA_ROUTE, "command/display.card")
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                    val options = ActivityOptions.makeBasic()
-                        .setLaunchDisplayId(ROUND_DISPLAY_ID)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                            Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    // 5.7: 466x466 bounds + 全画面モードも明示する
+                    val options = RoundCharmActivity.roundLaunchOptions()
                     runCatching { app.startActivity(intent, options.toBundle()) }
                         .onFailure { runCatching { app.startActivity(intent) } }
                 }
@@ -340,19 +341,38 @@ object CharmCommands {
             .put("sentToMuse", false)
     }
 
+    /** 5.7: カメラ起動の試行回数 (通知/PendingIntentを毎回新しくするため)。 */
+    @Volatile private var cameraLaunchSeq: Int = 0
+
     /** 丸画面をフルスクリーン通知+直接起動の両経路で起こす (4.5)。 */
     private fun showRoundScreenForCamera(context: Context, action: String) {
+        // 5.6: 未許可だと閉じた消灯・ロック状態から前面に出られない
+        if (!CharmRuntime.canUseFullScreenIntent(context)) {
+            CharmRuntime.noteWakeEvent(
+                "フルスクリーン通知が未許可だよ。閉じた状態では" +
+                    "カメラ画面が出られないかも (メイン画面で許可してね)")
+        }
+        val seq = ++cameraLaunchSeq
         val intent = Intent(context, RoundCharmActivity::class.java).apply {
+            // 5.7: 試行ごとにIntentを別物にする (同じPendingIntent/
+            // 同じ通知IDの再通知だとフルスクリーン通知が再発火
+            // しないことがあるため)
+            data = Uri.parse("maru-charm://round/camera/$seq")
             putExtra(RoundCharmActivity.EXTRA_ROUTE, "command/camera.$action")
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
             )
         }
+        // 5.7: displayId=2 だけでなく 466x466 bounds + 全画面
+        // モードも明示する (メイン画面ボタンと同じ経路)
         val options = runCatching {
-            ActivityOptions.makeBasic()
-                .setLaunchDisplayId(ROUND_DISPLAY_ID).toBundle()
+            RoundCharmActivity.roundLaunchOptions().toBundle()
         }.getOrNull()
+        CharmRuntime.setRoundLaunchDiag(
+            "カメラ起動を投げた (camera.$action #$seq) / " +
+                CharmRuntime.pendingLocalCameraDiag())
         // フルスクリーン通知 (ロック画面表示の正式な経路)。
         // RoundCharmActivity は showWhenLocked / turnScreenOn 付き。
         runCatching {
@@ -362,8 +382,10 @@ object CharmCommands {
                     CAMERA_CHANNEL, "カメラ起動",
                     NotificationManager.IMPORTANCE_HIGH)
             )
+            // 5.7: 前の通知が残っていると再発火しないことがある
+            manager.cancel(CAMERA_NOTIFICATION_ID)
             val fullScreen = PendingIntent.getActivity(
-                context, 2, intent,
+                context, 2000 + seq, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 options,
             )
@@ -378,10 +400,18 @@ object CharmCommands {
                 .setAutoCancel(true)
                 .build()
             manager.notify(CAMERA_NOTIFICATION_ID, notification)
+            CharmRuntime.noteWakeEvent("カメラのフルスクリーン通知を出した")
+        }.onFailure {
+            CharmRuntime.noteWakeEvent(
+                "カメラのフルスクリーン通知に失敗 (${it.javaClass.simpleName})")
         }
         // 直接起動も試みる (丸画面表示中・許可がある端末ではこちらが速い)
         runCatching { context.startActivity(intent, options) }
-            .onFailure { runCatching { context.startActivity(intent) } }
+            .onFailure {
+                CharmRuntime.noteWakeEvent(
+                    "カメラの直接起動は止められた (${it.javaClass.simpleName})")
+                runCatching { context.startActivity(intent) }
+            }
     }
 
     private const val CAMERA_CHANNEL = "camera-open"

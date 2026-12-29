@@ -300,24 +300,7 @@ class RoundCharmActivity : Activity() {
         launchRoute = intent?.getStringExtra(EXTRA_ROUTE) ?: "direct"
         // 小さいウィンドウ表示に引きずられないよう全画面を明示する。
         // (0.5まるガジェットで問題になった setDecorFitsSystemWindows(false) は使わない)
-        window.addFlags(
-            WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
-        )
-        // 0.2診断: windowが319x420の小さい矩形になった。小さいウィンドウ状態を
-        // タスクが保持している疑いがあるため、丸画面では466x466を明示する。
-        if (display?.displayId == 2) {
-            window.setGravity(Gravity.TOP or Gravity.START)
-            window.attributes = window.attributes.apply {
-                width = ROUND_PX
-                height = ROUND_PX
-                x = 0
-                y = 0
-                layoutInDisplayCutoutMode =
-                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-            }
-        }
+        applyRoundWindow()
         // 上部の暗い帯(ステータスバー領域)対策: バーの色を透明にし、
         // ウィンドウ背景を画面背景(黒)とそろえる。
         window.statusBarColor = Color.TRANSPARENT
@@ -1462,8 +1445,10 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 5.5")
+                appendLine("まるチャーム診断 5.7")
                 appendLine("起動経路: $launchRoute")
+                appendLine("丸画面起動: ${CharmRuntime.roundLaunchDiag}")
+                appendLine("カメラ依頼: ${CharmRuntime.pendingLocalCameraDiag()}")
                 appendLine("displayId: ${d?.displayId}")
                 appendLine("display rotation: ${d?.rotation}")
                 appendLine("window(decor): ${decor.width}x${decor.height}")
@@ -1553,6 +1538,50 @@ class RoundCharmActivity : Activity() {
     }
 
     /**
+     * 5.7: 丸画面ウィンドウを466x466全画面へ明示的に戻す。
+     * onCreate だけでなく onResume / onNewIntent でも呼ぶ。5.6で
+     * CLEAR_TASK を外したあと、閉じた状態で四角枠 (小さい矩形
+     * ウィンドウ状態) が残りやすくなったため、タスクが保持した
+     * 古いウィンドウ状態を前面復帰のたびに上書きする。あわせて
+     * アバターの移動/回転/伸縮 (傾き・引っ張りの残像) も中央へ
+     * 戻し、円形表示から始める。
+     */
+    private fun applyRoundWindow() {
+        window.addFlags(
+            WindowManager.LayoutParams.FLAG_FULLSCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+        )
+        if (display?.displayId == 2) {
+            window.setGravity(Gravity.TOP or Gravity.START)
+            window.attributes = window.attributes.apply {
+                width = ROUND_PX
+                height = ROUND_PX
+                x = 0
+                y = 0
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
+        }
+        if (::avatarContainer.isInitialized) {
+            avatarContainer.translationX = 0f
+            avatarContainer.translationY = 0f
+            avatarContainer.rotation = 0f
+            avatarContainer.scaleX = 1f
+            avatarContainer.scaleY = 1f
+            motionPosX = 0f
+            motionVelX = 0f
+        }
+        if (::rootView.isInitialized) {
+            rootView.setBackgroundColor(Color.BLACK)
+            rootView.requestLayout()
+            rootView.invalidate()
+        }
+        if (::maskView.isInitialized) maskView.invalidate()
+        if (::ringView.isInitialized) ringView.invalidate()
+    }
+
+    /**
      * システムバー(上部の通知領域など)を隠す。0.3実機で全画面466x466には
      * なったが上部に暗い帯が残ったため、InsetsControllerで隠し、色も透明化。
      * setDecorFitsSystemWindows(false) 単独は使わない(まるガジェット0.5の教訓)。
@@ -1587,6 +1616,13 @@ class RoundCharmActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        // 5.7: 四角枠の残像対策と、時計のまま問題の切り分け診断
+        applyRoundWindow()
+        CharmRuntime.setRoundLaunchDiag(
+            "丸画面が前面に出た (経路=$launchRoute" +
+                " / displayId=${display?.displayId}" +
+                " / decor=${window.decorView.width}x${window.decorView.height})")
+        CharmRuntime.noteWakeEvent("丸画面が前面に出た ($launchRoute)")
         // 4.7: 音声カメラ依頼側が「丸画面が前面か」を判定できるように
         CharmRuntime.setRoundResumed(true)
         // 4.6: 丸画面が前面に出ている間はL字スタンド表示中ではない。
@@ -1619,6 +1655,12 @@ class RoundCharmActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         launchRoute = intent.getStringExtra(EXTRA_ROUTE) ?: launchRoute
+        // 5.7: 既存タスクへ届いたときもウィンドウ状態を戻す
+        applyRoundWindow()
+        hideSystemBars()
+        CharmRuntime.setRoundLaunchDiag(
+            "丸画面へ新しい起動が届いた (経路=$launchRoute" +
+                " / 前面=$resumed / displayId=${display?.displayId})")
         // 4.6: 既に丸画面が前面のときの音声カメラ依頼等をここで受ける
         if (resumed) refresh()
     }
@@ -1634,14 +1676,42 @@ class RoundCharmActivity : Activity() {
         Handler(Looper.getMainLooper()).postDelayed({
             if (isFinishing || isDestroyed) return@postDelayed
             val bounds = windowManager.currentWindowMetrics.bounds
-            if (bounds.width() < ROUND_PX - 6 || bounds.height() < ROUND_PX - 6) {
-                startActivity(Intent(this, RoundCharmActivity::class.java).apply {
-                    putExtra(EXTRA_ROUTE, "$launchRoute/relaunch${attempt + 1}")
-                    putExtra(EXTRA_ATTEMPT, attempt + 1)
-                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
-                        Intent.FLAG_ACTIVITY_CLEAR_TASK)
-                }, roundLaunchOptions().toBundle())
-                finishAndRemoveTask()
+            val rootW = if (::rootView.isInitialized) rootView.width else 0
+            val rootH = if (::rootView.isInitialized) rootView.height else 0
+            if (bounds.width() < ROUND_PX - 6 ||
+                bounds.height() < ROUND_PX - 6 ||
+                (rootW in 1 until ROUND_PX - 6) ||
+                (rootH in 1 until ROUND_PX - 6)) {
+                // 5.7: まずウィンドウ状態を当て直し、それでも小さい
+                // 場合だけ起動し直す (四角枠の残像対策)。診断にも残す。
+                CharmRuntime.setRoundLaunchDiag(
+                    "小さいウィンドウだった (bounds=" +
+                        "${bounds.width()}x${bounds.height()}" +
+                        " / root=${rootW}x${rootH} / 経路=$launchRoute)")
+                applyRoundWindow()
+                hideSystemBars()
+                // 当て直しで戻るか少し待ってから、それでも小さい
+                // 場合だけ起動し直す
+                Handler(Looper.getMainLooper()).postDelayed({
+                    if (isFinishing || isDestroyed) return@postDelayed
+                    val b2 = windowManager.currentWindowMetrics.bounds
+                    if (b2.width() >= ROUND_PX - 6 &&
+                        b2.height() >= ROUND_PX - 6) {
+                        CharmRuntime.setRoundLaunchDiag(
+                            "ウィンドウを当て直して全画面に戻った " +
+                                "(${b2.width()}x${b2.height()})")
+                        return@postDelayed
+                    }
+                    startActivity(
+                        Intent(this, RoundCharmActivity::class.java).apply {
+                            putExtra(EXTRA_ROUTE,
+                                "$launchRoute/relaunch${attempt + 1}")
+                            putExtra(EXTRA_ATTEMPT, attempt + 1)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or
+                                Intent.FLAG_ACTIVITY_CLEAR_TASK)
+                        }, roundLaunchOptions().toBundle())
+                    finishAndRemoveTask()
+                }, 700)
             }
         }, 600)
     }
@@ -1738,6 +1808,10 @@ class RoundCharmActivity : Activity() {
         }
         refresh()
         if (cameraView.isAvailable) startCamera()
+        // 5.7: プレビュー準備完了を待たず、開いた時点でシャッター
+        // 待ちを始める。準備完了前に「シャッター」と言われても
+        // capturePhoto 側で準備完了まで保留する。
+        if (localSave) startLocalShutterListening()
     }
 
     /** ローカルカメラ依頼 ("open" / "photo" / "shutter") を処理する (3.3)。 */
@@ -2083,7 +2157,16 @@ class RoundCharmActivity : Activity() {
         val session = cameraSession
         val readerSurface = imageReader?.surface
         if (device == null || session == null || readerSurface == null) {
-            CharmRuntime.setPhoto("カメラの準備中だよ。少し待ってね")
+            // 5.7: 準備前にシャッターと言われたら捨てずに保留し、
+            // プレビュー準備完了 (onConfigured) で撮る
+            if (localSaveMode && cameraMode == CameraMode.PREVIEW) {
+                pendingAutoCapture = true
+                CharmRuntime.setLocalDiag(
+                    "コマンド=シャッター / 結果=カメラ準備待ち (保留)")
+                CharmRuntime.setNotice("カメラの準備ができたら撮るよ")
+            } else {
+                CharmRuntime.setPhoto("カメラの準備中だよ。少し待ってね")
+            }
             refresh()
             return
         }
@@ -2671,6 +2754,11 @@ class RoundCharmActivity : Activity() {
     override fun onPause() {
         resumed = false
         CharmRuntime.setRoundResumed(false)
+        // 5.7: 時計へ戻されたのか切り分けられるよう残す
+        CharmRuntime.setRoundLaunchDiag(
+            "丸画面が裏へ行った (経路=$launchRoute" +
+                " / displayId=${display?.displayId}" +
+                " / カメラ=$cameraMode / 通話=${CharmRuntime.callPhase})")
         mainHandler.removeCallbacks(volumeDownLongPress)
         volumeDownPressed = false
         volumeDownLongHandled = false

@@ -1,6 +1,7 @@
 package jp.maruclaude.charm
 
 import android.app.KeyguardManager
+import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -347,7 +348,22 @@ object CharmRuntime {
             " / 省電力モード=${pm?.isPowerSaveMode}" +
             " / 常駐型=$wakeFgsDiag" +
             " / CPU起床維持=$wakeLockHeld" +
-            " / マイク無音化=$wakeMicSilenced"
+            " / マイク無音化=$wakeMicSilenced" +
+            // 5.6: 未許可だと閉じた消灯・ロック状態から丸画面
+            // (カメラ含む) が前面に出られないため診断にも出す
+            " / フルスクリーン通知=${if (canUseFullScreenIntent(context)) "許可" else "未許可"}"
+    }
+
+    /**
+     * 5.6: フルスクリーン通知の許可状態 (Android 14+ は要許可)。
+     * 未許可だと閉じた消灯・ロック状態からの丸画面起動が
+     * 前面に出ず、音声カメラ依頼も受け取れない。
+     */
+    fun canUseFullScreenIntent(context: Context): Boolean {
+        if (android.os.Build.VERSION.SDK_INT < 34) return true
+        val nm = context.applicationContext
+            .getSystemService(NotificationManager::class.java)
+        return nm?.canUseFullScreenIntent() == true
     }
 
     fun setWakeScores(last: Float, peak: Float, mean: Float = 0f) {
@@ -567,6 +583,37 @@ object CharmRuntime {
 
     fun setRoundResumed(value: Boolean) { roundResumed = value }
 
+    /**
+     * 5.7: メイン画面が前面か。ウェイク検出後の丸画面前面確認で、
+     * 本体を開いてメイン画面を見ているときに丸画面へ引き戻さない
+     * ための判定に使う。
+     */
+    @Volatile var mainResumed: Boolean = false; private set
+
+    fun setMainResumed(value: Boolean) { mainResumed = value }
+
+    /**
+     * 5.7: 丸画面起動の直近結果 (診断用)。「ねえミューズで時計の
+     * まま」の切り分け用に、起動を投げた条件と、前面に出た/裏へ
+     * 行った時刻・経路・ウィンドウサイズを残す。本文は含めない。
+     */
+    @Volatile var roundLaunchDiag: String = "まだないよ"; private set
+
+    fun setRoundLaunchDiag(value: String) {
+        val time = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.JAPAN)
+            .format(java.util.Date())
+        roundLaunchDiag = "$time $value"
+    }
+
+    /** 5.7: ローカルカメラ依頼の診断 (宛先・経過)。 */
+    fun pendingLocalCameraDiag(): String {
+        val action = pendingLocalCameraAction ?: return "依頼なし"
+        val ageSec = (System.currentTimeMillis() - pendingLocalCameraAtMs) / 1000
+        return "依頼=$action / 宛先=${if (pendingLocalCameraForLStand) "L字" else "丸画面"}" +
+            " / ${ageSec}秒前 / L字表示中=${isLStandShowing()}" +
+            " / 丸画面前面=$roundResumed"
+    }
+
     /** 依頼の宛先が自分 (forLStand) のときだけ受け取る。 */
     fun consumeLocalCameraAction(forLStand: Boolean = false): String? {
         val action = pendingLocalCameraAction ?: return null
@@ -703,6 +750,14 @@ object CharmRuntime {
     @Volatile var gadgetService: GadgetService? = null
     /** 直近の再接続キックの理由 (診断用。本文・トークンは含めない)。 */
     @Volatile var reconnectInfo: String = "まだないよ"; private set
+    /**
+     * 5.7: 直近の切断/エラーの理由 (core の LinkOutcome や例外種別)。
+     * 従来は Disconnected イベントの outcome を捨てていたため、
+     * 待機を繰り返しても理由が診断に出なかった。
+     */
+    @Volatile var connReason: String = "まだないよ"; private set
+
+    fun setConnReason(value: String) { connReason = value }
     // 2.1: 接続状態の遷移と経過時間 (診断用。本文・トークンは含めない)。
     // 状態が変わった時刻だけを記録し、同じ状態内の文言更新では
     // 経過時間をリセットしない (CONNECTINGで止まっているか分かるように)。
@@ -717,8 +772,9 @@ object CharmRuntime {
     fun connDiag(): String {
         val history = synchronized(connHistory) { connHistory.takeLast(5) }
         val current = "$connState ${connStateAgeMs() / 1000}秒"
-        return if (history.isEmpty()) current
+        val base = if (history.isEmpty()) current
             else history.joinToString(" → ") + " → " + current
+        return base + " / 直近理由=$connReason"
     }
 
     fun setReconnectInfo(value: String) { reconnectInfo = value }
@@ -772,7 +828,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "5.5",
+            version = "5.7",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +

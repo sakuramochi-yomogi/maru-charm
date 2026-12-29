@@ -114,6 +114,12 @@ class WakeWordListener(
     // Vosk経路が使えたか)。使えなかった場合は呼び出し側が従来の
     // SpeechRecognizer へ落とす。
     @Volatile private var commandCallback: ((String?, Boolean) -> Unit)? = null
+    // 5.7: コマンド聞き取りの世代。前回のコマンドループが終了処理中
+    // (jobがまだactive) のときに次のシャッター待ちが来ると、
+    // 「既にコマンド聞き取り中」と誤判定して新しいループを始めず、
+    // シャッター待ちが消える競合があった。
+    @Volatile private var commandGeneration: Long = 0
+    @Volatile private var commandJobGeneration: Long = -1
     // 5.5: シャッター待ちでは合図音を鳴らさない (繰り返し聞くため)
     @Volatile private var commandQuiet: Boolean = false
     // 開き直しの世代。古いループの後始末が新しい聞き取り状態を
@@ -133,6 +139,7 @@ class WakeWordListener(
     ) {
         commandCallback = callback
         commandQuiet = quiet
+        commandGeneration++
         methodInUse = -1
         refresh()
     }
@@ -152,9 +159,11 @@ class WakeWordListener(
         // 5.4: コマンド聞き取り中はウェイク条件 (localActive等) で
         // 止めない。定期refreshでも開き直さない。
         if (commandCallback != null) {
-            if (job?.isActive == true && methodInUse == METHOD_COMMAND) return
+            if (job?.isActive == true && methodInUse == METHOD_COMMAND &&
+                commandJobGeneration == commandGeneration) return
             stopInternal()
             methodInUse = METHOD_COMMAND
+            commandJobGeneration = commandGeneration
             val gen = ++generation
             job = scope.launch(Dispatchers.IO) { listenLoopVoskCommand(gen) }
             return
@@ -771,6 +780,11 @@ class WakeWordListener(
         var voskOk = true
         try {
             runCatching { wakeLock?.acquire(COMMAND_LISTEN_MS + 5_000) }
+            // 5.7: 直前の聞き取り (呼びかけ/前回コマンド) の
+            // AudioRecord 解放を待ってから開く。すぐ開くと無音化/
+            // 開けないことがあり、コマンドが拾えなかった。
+            delay(250)
+            if (gen != generation) return
             record = openRecord()
             if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
                 voskOk = false
@@ -982,21 +996,37 @@ object VoskWakeEngine {
             .joinToString(prefix = "[\"", separator = "\", \"", postfix = "\"]")
 
     /**
+     * 認識結果の正規化。空白の揺れを吸収し、未知語 "[unk]" の
+     * トークンを落とす (5.6)。Vosk は "[unk] シャッター" のように
+     * ノイズや前の語へ [unk] をくっつけて返すことがあり、そのまま
+     * 完全一致で比べると即確定できず反応しづらくなるため。
+     */
+    private fun normalizeHeard(heard: String): String =
+        heard.replace(Regex("[\\s　]+"), " ").trim()
+            .split(" ")
+            .filter { it.isNotEmpty() && it != "[unk]" }
+            .joinToString(" ")
+
+    /**
      * 5.4: 動詞まで聞き取れたコマンドか (即確定してよいか)。
      * 「カメラ」「写真」だけの部分結果では確定せず、続きを待つ。
+     * 5.6: 1語コマンドも2語コマンドと同じ末尾一致に緩和した
+     * ([unk] は正規化で落とすので "[unk] シャッター" でも確定する)。
      */
     fun isCommandPhrase(heard: String): Boolean {
-        val normalized = heard.replace(Regex("[\\s　]+"), " ").trim()
-        if (normalized.isEmpty() || normalized == "[unk]") return false
-        return COMMAND_PHRASES.any {
-            it.contains(" ") && (normalized == it || normalized.endsWith(" $it"))
-        } || normalized in listOf("シャッター", "撮って", "閉じて", "やめて")
+        val normalized = normalizeHeard(heard)
+        if (normalized.isEmpty()) return false
+        val immediate = COMMAND_PHRASES.filter { it.contains(" ") } +
+            listOf("シャッター", "撮って", "閉じて", "やめて")
+        return immediate.any {
+            normalized == it || normalized.endsWith(" $it")
+        }
     }
 
-    /** 認識結果が呼びかけか (空白の揺れを吸収して比べる)。 */
+    /** 認識結果が呼びかけか (空白の揺れと [unk] を吸収して比べる)。 */
     fun isWakePhrase(heard: String): Boolean {
-        val normalized = heard.replace(Regex("[\\s　]+"), " ").trim()
-        if (normalized.isEmpty() || normalized == "[unk]") return false
+        val normalized = normalizeHeard(heard)
+        if (normalized.isEmpty()) return false
         return PHRASES.any { normalized == it || normalized.endsWith(" $it") }
     }
 }

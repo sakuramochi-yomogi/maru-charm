@@ -10,7 +10,10 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.app.KeyguardManager
+import android.hardware.display.DisplayManager
 import android.net.ConnectivityManager
+import android.net.Uri
 import android.net.Network
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
@@ -189,7 +192,12 @@ class LinkForegroundService : Service() {
         // 接続待ちでスリープに戻らないように)
         acquireWakeLock()
         // 4.5: L字スタンド表示中はメイン画面が正面なので丸画面は起こさない
-        if (!CharmRuntime.isLStandShowing()) showRoundScreenForWake()
+        if (!CharmRuntime.isLStandShowing()) {
+            showRoundScreenForWake("ウェイク検出")
+            // 5.7: 時計のままになることがあるため、前面に出たか確認して
+            // 出ていなければ起こし直す (条件は診断に残す)
+            scheduleRoundForegroundCheck("ウェイク検出")
+        }
         if (job?.isActive != true) launchSession()
         else kickReconnect("Hey Museを聞いたので")
         val connected =
@@ -412,18 +420,103 @@ class LinkForegroundService : Service() {
      * 通知 (許可があればロック画面に丸画面が出る) と直接起動の両方を
      * 試みる。どちらも失敗しても通話自体は音声だけで進む。
      */
-    private fun showRoundScreenForWake() {
+    /** 5.7: 丸画面起動の試行回数 (通知/PendingIntentを毎回新しくするため)。 */
+    @Volatile private var roundLaunchSeq: Int = 0
+
+    /**
+     * 5.7: ウェイク検出後に丸画面が前面へ出たか確認し、出ていなければ
+     * 起こし直す。実機5.6で「ねえミューズ」のあと時計のままのことが
+     * あった。フルスクリーン通知は画面ON・未ロックだとヘッズアップ
+     * 止まりになることがあり、直接起動はバックグラウンド起動制限で
+     * 無言で弾かれることがあるため、1回投げて終わりにしない。
+     * 本体を開いてメイン画面を見ているときは引き戻さない。
+     */
+    private fun scheduleRoundForegroundCheck(reason: String) {
+        scope.launch {
+            for (delayMs in longArrayOf(1_200L, 2_300L)) {
+                delay(delayMs)
+                if (stoppedByUser) return@launch
+                if (CharmRuntime.roundResumed) return@launch
+                if (CharmRuntime.isLStandShowing() ||
+                    CharmRuntime.mainResumed) return@launch
+                CharmRuntime.noteWakeEvent(
+                    "丸画面が前面に出ていないので起こし直す ($reason)")
+                showRoundScreenForWake("$reason/起こし直し")
+            }
+            if (!CharmRuntime.roundResumed &&
+                !CharmRuntime.isLStandShowing() &&
+                !CharmRuntime.mainResumed) {
+                CharmRuntime.setRoundLaunchDiag(
+                    "前面に出なかった ($reason) / " +
+                        roundLaunchConditions())
+                CharmRuntime.noteWakeEvent(
+                    "丸画面が前面に出なかった ($reason)。診断の" +
+                        "「丸画面起動」行を見てね")
+            }
+        }
+    }
+
+    /** 5.7: 丸画面起動時の条件 (診断用。本文は含めない)。 */
+    private fun roundLaunchConditions(): String {
+        val pm = getSystemService(PowerManager::class.java)
+        val km = getSystemService(KeyguardManager::class.java)
+        val display2 = runCatching {
+            getSystemService(DisplayManager::class.java)?.getDisplay(2)
+        }.getOrNull()
+        val display2State = when (display2?.state) {
+            android.view.Display.STATE_ON -> "ON"
+            android.view.Display.STATE_OFF -> "OFF"
+            android.view.Display.STATE_DOZE -> "DOZE"
+            android.view.Display.STATE_DOZE_SUSPEND -> "DOZE_SUSPEND"
+            null -> "なし"
+            else -> "state=${display2.state}"
+        }
+        return "画面=${if (pm?.isInteractive == true) "ON" else "OFF"}" +
+            " / ロック=${km?.isKeyguardLocked}" +
+            " / サブ画面=$display2State" +
+            " / 丸画面前面=${CharmRuntime.roundResumed}" +
+            " / メイン前面=${CharmRuntime.mainResumed}" +
+            " / L字表示中=${CharmRuntime.isLStandShowing()}" +
+            " / 角度=${CharmRuntime.hingeAngleDeg?.let { "%.0f度".format(it) } ?: "不明"}" +
+            " / フルスクリーン通知=" +
+            if (CharmRuntime.canUseFullScreenIntent(this)) "許可" else "未許可"
+    }
+
+    private fun showRoundScreenForWake(reason: String = "ウェイク") {
+        // 5.6: フルスクリーン通知が未許可だと閉じた消灯・ロック
+        // 状態から前面に出られない。原因が診断で分かるよう残す
+        // (許可はメイン画面「ロック画面表示を許可する」から)。
+        if (!CharmRuntime.canUseFullScreenIntent(this)) {
+            CharmRuntime.noteWakeEvent(
+                "フルスクリーン通知が未許可だよ。閉じた状態では" +
+                    "丸画面が出られないかも (メイン画面で許可してね)")
+        }
+        val seq = ++roundLaunchSeq
         val intent = Intent(this, RoundCharmActivity::class.java).apply {
+            // 5.7: 試行ごとにIntentを別物にする。同じPendingIntent/
+            // 同じ通知IDの再通知だと、フルスクリーン通知が再発火
+            // しないことがあるため。
+            data = Uri.parse("maru-charm://round/wake/$seq")
             putExtra(RoundCharmActivity.EXTRA_ROUTE, "hey-muse")
+            // 5.6: FLAG_ACTIVITY_CLEAR_TASK は付けない。前面復帰時に
+            // タスクごと作り直されて onPause が走り、開いた直後の
+            // カメラを閉じる競合の元になるため。RoundCharmActivity は
+            // singleInstance なので既存インスタンスへ onNewIntent が届く。
             addFlags(
                 Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_CLEAR_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_REORDER_TO_FRONT,
             )
         }
+        // 5.7: メイン画面ボタンと同じ起動オプション (displayId=2 +
+        // 466x466 bounds + 全画面モード) を使う。従来はdisplayId
+        // だけだったため、小さい四角ウィンドウ状態を引きずる/
+        // 時計に負ける経路があった。
         val options = runCatching {
-            ActivityOptions.makeBasic().setLaunchDisplayId(2).toBundle()
+            RoundCharmActivity.roundLaunchOptions().toBundle()
         }.getOrNull()
+        CharmRuntime.setRoundLaunchDiag(
+            "起動を投げた ($reason #$seq) / " + roundLaunchConditions())
         // フルスクリーン通知 (ロック画面表示の正式な経路)
         runCatching {
             val manager = getSystemService(NotificationManager::class.java)
@@ -431,8 +524,11 @@ class LinkForegroundService : Service() {
                 NotificationChannel(
                     WAKE_CHANNEL, "Hey Muse検出", NotificationManager.IMPORTANCE_HIGH)
             )
+            // 5.7: 前の通知が残っていると再通知でフルスクリーン
+            // 通知が発火しないことがあるため、先に消してから出す
+            manager.cancel(WAKE_NOTIFICATION_ID)
             val fullScreen = PendingIntent.getActivity(
-                this, 1, intent,
+                this, 1000 + seq, intent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
                 options,
             )
@@ -753,6 +849,12 @@ class LinkForegroundService : Service() {
                 throw e
             } catch (e: Throwable) {
                 if (!stoppedByUser && isActive && generation == sessionGeneration) {
+                    // 5.7: 例外種別 (とHTTP状態だけ) を診断に残す
+                    val http = Regex("HTTP (\\d{3})")
+                        .find(e.message.orEmpty())?.groupValues?.getOrNull(1)
+                    CharmRuntime.setConnReason(
+                        "例外 ${e.javaClass.simpleName}" +
+                            (http?.let { " / HTTP=$it" } ?: ""))
                     CharmRuntime.setState(
                         CharmRuntime.ConnState.ERROR,
                         "接続でエラーが出たよ (${e.javaClass.simpleName})。" +
@@ -963,15 +1065,21 @@ class LinkForegroundService : Service() {
 
     private fun onServiceEvent(event: ServiceEvent) {
         val (state, text) = when (event) {
-            is ServiceEvent.Unpaired ->
+            is ServiceEvent.Unpaired -> {
+                CharmRuntime.setConnReason("未登録 (Unpaired)")
                 CharmRuntime.ConnState.UNPAIRED to
                     "未登録: サインインが必要だよ。メイン画面でコードを送って登録してね"
-            is ServiceEvent.SdkTokenChanged ->
+            }
+            is ServiceEvent.SdkTokenChanged -> {
+                CharmRuntime.setConnReason("SDKトークン変更 (SdkTokenChanged)")
                 CharmRuntime.ConnState.ERROR to
                     "SDKトークンが変わったよ。メイン画面で再サインインしてね"
-            is ServiceEvent.TokenRefused ->
+            }
+            is ServiceEvent.TokenRefused -> {
+                CharmRuntime.setConnReason("登録拒否 (TokenRefused)")
                 CharmRuntime.ConnState.ERROR to
                     "登録が拒否されたよ。SDKトークンは残ってるから、メイン画面で再サインインしてね"
+            }
             is ServiceEvent.Connecting -> {
                 waitingUntilMs = 0
                 acquireWakeLock()
@@ -984,6 +1092,7 @@ class LinkForegroundService : Service() {
                         "待機${consecutiveWaiting}回のあと接続したよ")
                 }
                 consecutiveWaiting = 0
+                CharmRuntime.setConnReason("接続できたよ (Registered)")
                 waitingUntilMs = 0
                 waitingGeneration++
                 watchdogJob?.cancel()
@@ -995,7 +1104,20 @@ class LinkForegroundService : Service() {
             }
             is ServiceEvent.Disconnected -> {
                 acquireWakeLock()
-                CharmRuntime.ConnState.DISCONNECTED to "切断されたよ。再接続を試みてるね"
+                // 5.7: 切断理由 (LinkOutcome) を診断に残す。従来は
+                // 捨てていたため、待機を繰り返しても理由が分からなかった。
+                val reason = when (event.outcome.name) {
+                    "UNREACHABLE" -> "サーバーに届かない (UNREACHABLE)"
+                    "AUTH_REJECTED" -> "認証が拒否された (AUTH_REJECTED)"
+                    "FORBIDDEN" -> "禁止された (FORBIDDEN)"
+                    "UNPAIRED" -> "未登録扱い (UNPAIRED)"
+                    "CLOSED" -> "通信が閉じた (CLOSED)"
+                    "STOPPED" -> "停止した (STOPPED)"
+                    else -> event.outcome.name
+                }
+                CharmRuntime.setConnReason(reason)
+                CharmRuntime.ConnState.DISCONNECTED to
+                    "切断されたよ ($reason)。再接続を試みてるね"
             }
             is ServiceEvent.CommandsOmitted ->
                 CharmRuntime.connState to "一部のコマンドが省略されたよ"
@@ -1007,6 +1129,10 @@ class LinkForegroundService : Service() {
                 waitingGeneration++
                 scheduleWaitingWatchdog(event.delayMs)
                 val seconds = (minOf(event.delayMs, MAX_WAIT_MS) + 999) / 1000
+                // 5.7: 待機の理由も直近の切断理由を添えて診断に出す
+                CharmRuntime.setReconnectInfo(
+                    "待機${consecutiveWaiting}回目 / 理由=${CharmRuntime.connReason}" +
+                        " / 次回再試行まで約${(event.delayMs + 999) / 1000}秒")
                 val hint = if (consecutiveWaiting >= 4) {
                     "長く続くようなら、メイン画面で再サインインを試してね" +
                         "(SDKトークンは残ってるよ)"
