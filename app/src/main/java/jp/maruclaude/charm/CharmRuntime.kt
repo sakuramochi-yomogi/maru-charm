@@ -56,26 +56,31 @@ object CharmRuntime {
     }
 
     /**
-     * ライブ映像の表示倍率 (0=小, 1=中, 2=大)。デフォルトは中。
-     * 0.7の中央クロップ (倍率1.0) はアップになって端が切れたため
-     * (実機確認)、中は0.85で全体が収まる寄りにする。
-     * 小=0.75 (もっと収まる)、大=1.0 (0.7と同じ中央クロップ)。
+     * ライブ映像・アバター動画の表示倍率。デフォルトは中。
+     * 0=小0.75 / 1=中0.85 / 2=大1.0 (0.7と同じ中央クロップ) /
+     * 3=全体0.60 (4.7追加。全体像が丸の中に余裕をもって収まる引き)。
+     * 既存ユーザーの保存値の意味を変えないため、全体は末尾の3に足した
+     * (切り替え順は 全体→小→中→大)。
      */
     fun liveZoomLevel(context: Context): Int =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getInt(KEY_LIVE_ZOOM, 1).coerceIn(0, 2)
+            .getInt(KEY_LIVE_ZOOM, 1).coerceIn(0, 3)
 
     fun setLiveZoomLevel(context: Context, level: Int) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putInt(KEY_LIVE_ZOOM, level.coerceIn(0, 2)).apply()
+            .edit().putInt(KEY_LIVE_ZOOM, level.coerceIn(0, 3)).apply()
         notifyListeners()
     }
 
     fun liveZoomFactor(context: Context): Float =
-        when (liveZoomLevel(context)) { 0 -> 0.75f; 2 -> 1.0f; else -> 0.85f }
+        when (liveZoomLevel(context)) {
+            3 -> 0.60f; 0 -> 0.75f; 2 -> 1.0f; else -> 0.85f
+        }
 
     fun liveZoomLabel(context: Context): String =
-        when (liveZoomLevel(context)) { 0 -> "小"; 2 -> "大"; else -> "中" }
+        when (liveZoomLevel(context)) {
+            3 -> "全体"; 0 -> "小"; 2 -> "大"; else -> "中"
+        }
 
     /**
      * 通話の半二重/全二重。デフォルトは半二重 (halfDuplex=true、実機確認済み)。
@@ -209,6 +214,11 @@ object CharmRuntime {
     fun wakeSensitivityLabel(context: Context): String =
         when (wakeSensitivity(context)) { 0 -> "低"; 2 -> "高"; else -> "標準" }
 
+    /** 感度ごとの検出境目 (直近5回平均に対する cutoff)。5.0で高は0.10
+     *  (平均0.08超えが続いた場合も拾う持続条件あり。低・標準は従来どおり)。 */
+    fun wakeCutoff(context: Context): Float =
+        when (wakeSensitivity(context)) { 0 -> 0.26f; 2 -> 0.10f; else -> 0.22f }
+
     /** 充電中だけ聞き取るか。デフォルトは充電中のみ (電池配慮)。 */
     fun wakeChargingOnly(context: Context): Boolean =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -227,7 +237,14 @@ object CharmRuntime {
     /** 検出スコアの直近値とピーク (診断用。本文は含めない)。 */
     @Volatile var wakeLastScore: Float = 0f; private set
     @Volatile var wakePeakScore: Float = 0f; private set
+    /** 直近5回平均スコア (5.0)。境目と比較されるのはこちら。 */
+    @Volatile var wakeMeanScore: Float = 0f; private set
     /** 検出回数と直近の検出時刻 (診断用)。 */
+    /** マイク入力ピーク直近10秒・最大 (0..32767) と増幅倍率・音源 (4.9)。 */
+    @Volatile var wakeInputPeak: Int = 0; private set
+    @Volatile var wakeInputPeakMax: Int = 0; private set
+    @Volatile var wakeGain: Float = 1f; private set
+    @Volatile var wakeSourceName: String = "未定"; private set
     @Volatile var wakeDetectCount: Int = 0; private set
     @Volatile var wakeLastDetectAtMs: Long = 0; private set
 
@@ -304,9 +321,32 @@ object CharmRuntime {
             " / マイク無音化=$wakeMicSilenced"
     }
 
-    fun setWakeScores(last: Float, peak: Float) {
-        wakeLastScore = last; wakePeakScore = peak
+    fun setWakeScores(last: Float, peak: Float, mean: Float = 0f) {
+        wakeLastScore = last; wakePeakScore = peak; wakeMeanScore = mean
+        // 4.8: メイン画面のテスト表示を約1秒ごとに更新するため通知する
+        notifyListeners()
     }
+
+    fun setWakeInputDiag(peak: Int, gain: Float, peakMax: Int, source: String) {
+        wakeInputPeak = peak; wakeGain = gain
+        wakeInputPeakMax = peakMax; wakeSourceName = source
+    }
+
+    /** マイク音源 0=自動(MIC優先、5.0) / 1=MIC固定 / 2=VOICE_RECOGNITION固定。 */
+    fun wakeMicSource(context: Context): Int =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_WAKE_MIC_SOURCE, 0).coerceIn(0, 2)
+
+    fun setWakeMicSource(context: Context, value: Int) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_WAKE_MIC_SOURCE, value.coerceIn(0, 2)).apply()
+        notifyListeners()
+    }
+
+    fun wakeMicSourceLabel(context: Context): String =
+        when (wakeMicSource(context)) {
+            1 -> "MIC固定"; 2 -> "音声認識用固定"; else -> "自動(MIC優先)"
+        }
 
     fun noteWakeDetected() {
         wakeDetectCount++
@@ -314,8 +354,13 @@ object CharmRuntime {
         notifyListeners()
     }
 
-    /** Hey Muse の診断文字列 (状態・検出回数・スコア。本文は含めない)。 */
-    fun wakeDiag(context: Context): String {
+    /**
+     * Hey Muse の診断文字列 (状態・検出回数・スコア。本文は含めない)。
+     * 3.7: 通常は要点だけ (環境1行+直近遷移5件、音声詳細なし)。
+     * detailed=true で音声詳細も出す。遷移はどちらも直近5件まで
+     * (古い遷移は切る)。
+     */
+    fun wakeDiag(context: Context, detailed: Boolean = false): String {
         val last = if (wakeLastDetectAtMs == 0L) "まだないよ"
             else "${(System.currentTimeMillis() - wakeLastDetectAtMs) / 1000}秒前"
         return "設定=${if (wakeEnabled(context)) "ON" else "OFF"}" +
@@ -325,15 +370,221 @@ object CharmRuntime {
             " / 検出=${wakeDetectCount}回 (直近: $last)" +
             " / スコア 直近=${"%.2f".format(wakeLastScore)}" +
             " ピーク=${"%.2f".format(wakePeakScore)}" +
+            " 平均5回=${"%.2f".format(wakeMeanScore)}" +
+            " 境目=${"%.2f".format(wakeCutoff(context))}" +
+            " / 音源=$wakeSourceName 入力ピーク直近10秒=$wakeInputPeak" +
+            " 最大=$wakeInputPeakMax 増幅=${"%.1f".format(wakeGain)}倍" +
             " / $wakeStatus" +
+            " / ローカルカメラ中=${localCameraSessionActive()}" +
+            " / L字表示中=${isLStandShowing()}" +
             "\nHey Muse環境: ${wakeEnvDiag(context)}" +
-            "\nHey Muse音声: $wakeAudioDiag" +
-            "\nHey Muse遷移: " +
+            (if (detailed) "\nHey Muse音声: $wakeAudioDiag" else "") +
+            "\nHey Muse遷移(直近5件): " +
             synchronized(wakeHistory) {
                 if (wakeHistory.isEmpty()) "まだないよ"
-                else wakeHistory.joinToString(" → ")
+                else wakeHistory.takeLast(5).joinToString(" → ")
             }
     }
+
+    // --- アバターの動き (2.7 加速度センサー) ---
+    /**
+     * 傾けるとアバターがその方向へ走り、強く振ると転ぶ動き。
+     * デフォルトONだが、丸画面表示中だけセンサーを登録し、
+     * 通話中は控えめ・カメラ/写真中は止まる (RoundCharmActivity)。
+     */
+    fun motionEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_MOTION_ENABLED, true)
+
+    fun setMotionEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_MOTION_ENABLED, enabled).apply()
+        notifyListeners()
+    }
+
+    /** 動きの強さ 0=弱 / 1=標準 / 2=強。デフォルトは標準。 */
+    fun motionStrength(context: Context): Int =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_MOTION_STRENGTH, 1).coerceIn(0, 2)
+
+    fun setMotionStrength(context: Context, level: Int) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_MOTION_STRENGTH, level.coerceIn(0, 2)).apply()
+        notifyListeners()
+    }
+
+    fun motionStrengthLabel(context: Context): String =
+        when (motionStrength(context)) { 0 -> "弱"; 2 -> "強"; else -> "標準" }
+
+    /**
+     * 転んだときに頭上・周囲へ転倒エフェクト (回る星・汗・衝撃線) を
+     * 出すか (3.2、Gemini監査の案A)。デフォルトON。顔のパーツには
+     * 重ねないので、アバターが変わっても動画で顔が動いてもズレない。
+     */
+    fun fallEffectEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_FALL_EFFECT_ENABLED, true)
+
+    fun setFallEffectEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_FALL_EFFECT_ENABLED, enabled).apply()
+        notifyListeners()
+    }
+
+    // --- オフライン音声コマンド (3.3 ローカル処理) ---
+    /**
+     * Hey Muse 検出後、接続できていないとき端末内音声認識で
+     * 「ライト付けて/消して」「カメラ起動」「写真撮って」を
+     * ローカル処理するか。デフォルトON。接続できているときは
+     * 従来どおり通話を始めるので、通常通話には影響しない。
+     * オンライン時の camera.open / camera.shutter コマンドも
+     * この設定で止められる。
+     */
+    fun localVoiceEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_LOCAL_VOICE_ENABLED, true)
+
+    fun setLocalVoiceEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_LOCAL_VOICE_ENABLED, enabled).apply()
+        notifyListeners()
+    }
+
+    /** ローカル音声コマンドの聞き取り中か (Hey Museリスナーと競合させない)。 */
+    @Volatile var localActive: Boolean = false; private set
+    /** ローカル処理の平易な状態文言 (画面表示用)。 */
+    @Volatile var localStatus: String = "ローカル音声: まだ使ってないよ"; private set
+    /** ローカル処理の診断 (コマンド種別・結果・認識方式。本文は含めない)。 */
+    @Volatile var localDiag: String = "まだないよ"; private set
+
+    fun setLocalActive(value: Boolean) {
+        if (localActive != value) { localActive = value; notifyListeners() }
+    }
+
+    fun setLocalStatus(value: String) { localStatus = value; notifyListeners() }
+    fun setLocalDiag(value: String) { localDiag = value }
+
+    /**
+     * ローカル保存カメラのセッション中か (プレビュー表示中)。
+     * Hey Muse リスナーを止めてマイク競合を避ける。丸画面が
+     * 受け取れなかった場合に備え、古いセッションは無効扱いにする。
+     */
+    @Volatile private var localCameraSessionSinceMs: Long = 0
+
+    fun setLocalCameraSession(active: Boolean) {
+        localCameraSessionSinceMs =
+            if (active) System.currentTimeMillis() else 0
+        notifyListeners()
+    }
+
+    fun localCameraSessionActive(): Boolean =
+        localCameraSessionSinceMs != 0L &&
+            System.currentTimeMillis() - localCameraSessionSinceMs < 180_000
+
+    /**
+     * ローカルカメラ依頼 ("open" / "photo" / "shutter")。
+     * サービス/Museコマンドから置き、表示中の画面が1回だけ受け取る。
+     * 4.5: L字スタンド表示中はメイン画面 (LStandAvatarView) 宛て、
+     * それ以外は丸画面宛てに振り分ける (依頼時点の表示状態で決める)。
+     * あわせて、依頼時点で setLocalCameraSession(true) を立てるのを
+     * やめた。実際にカメラが開いた画面側が立てる。起動に失敗しても
+     * Hey Muse が最長3分止まったままにならないため (Gemini指摘)。
+     * 受け手が現れなかった依頼は30秒で捨てる (後から画面を開いた
+     * ときに突然カメラが開かないように)。
+     */
+    @Volatile private var pendingLocalCameraAction: String? = null
+    @Volatile private var pendingLocalCameraForLStand: Boolean = false
+    @Volatile private var pendingLocalCameraAtMs: Long = 0
+
+    fun requestLocalCamera(action: String) {
+        pendingLocalCameraAction = action
+        pendingLocalCameraForLStand = isLStandShowing()
+        pendingLocalCameraAtMs = System.currentTimeMillis()
+        notifyListeners()
+    }
+
+    /**
+     * 丸画面 (RoundCharmActivity) がいま前面 (onResume中) か (4.7)。
+     * 音声カメラ依頼で、既に前面の丸画面へフルスクリーン通知+
+     * startActivity を投げると onPause が一瞬走り、開いた直後の
+     * カメラプレビューを onPause 側が閉じてしまう。前面のときは
+     * 起動通知を投げず、依頼だけ置いて画面側に受け取らせる。
+     */
+    @Volatile var roundResumed: Boolean = false; private set
+
+    fun setRoundResumed(value: Boolean) { roundResumed = value }
+
+    /** 依頼の宛先が自分 (forLStand) のときだけ受け取る。 */
+    fun consumeLocalCameraAction(forLStand: Boolean = false): String? {
+        val action = pendingLocalCameraAction ?: return null
+        if (System.currentTimeMillis() - pendingLocalCameraAtMs > 30_000) {
+            pendingLocalCameraAction = null
+            return null
+        }
+        // 4.6: 宛先は依頼時点ではなく「いま表示している画面」で判定する。
+        // L字のまま本体を閉じると依頼時点の宛先が古くなり、丸画面で
+        // 受け取れず音声カメラが開かなかった (4.5実機)。
+        if (isLStandShowing() != forLStand) return null
+        pendingLocalCameraAction = null
+        return action
+    }
+
+    // --- L字スタンドモード (3.9) ---
+    /**
+     * 本体をL字 (約90度) で置いたとき、メイン画面の上半分へ
+     * 丸型チャームを表示するか。デフォルトON。開閉角度の監視は
+     * MainActivity が前面にある間だけ行い、WakeLockは使わない。
+     */
+    fun lStandEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_L_STAND_ENABLED, true)
+
+    fun setLStandEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_L_STAND_ENABLED, enabled).apply()
+        notifyListeners()
+    }
+
+    /** L字スタンド表示中か (診断・画面表示用)。 */
+    @Volatile var lStandActive: Boolean = false; private set
+    /** 直近の開閉角度 (度)。未取得・センサー無しはnull。 */
+    @Volatile var hingeAngleDeg: Float? = null; private set
+    /** 開閉角度センサーがあるか (null=未確認)。 */
+    @Volatile var hingeSensorPresent: Boolean? = null; private set
+
+    fun setLStandState(active: Boolean, angleDeg: Float?, sensorPresent: Boolean?) {
+        val changed = lStandActive != active ||
+            hingeSensorPresent != sensorPresent ||
+            (angleDeg == null) != (hingeAngleDeg == null) ||
+            (angleDeg != null && hingeAngleDeg != null &&
+                kotlin.math.abs(angleDeg - hingeAngleDeg!!) >= 1f)
+        lStandActive = active
+        if (angleDeg != null) hingeAngleDeg = angleDeg
+        if (sensorPresent != null) hingeSensorPresent = sensorPresent
+        if (changed) notifyListeners()
+    }
+
+    /**
+     * いま実際にL字スタンドが正面に出ているか (4.6)。
+     * lStandActive は MainActivity が前面でなくなっても残ることが
+     * あった (L字のまま本体を閉じると角度イベントが止まり、終了判定を
+     * 通らない)。そのまま使うと音声カメラの宛先がL字画面になり、
+     * Hey Muse 検出時も丸画面を起こさなくなる。角度が終了範囲なら
+     * 表示中でないものとして扱う。あわせて MainActivity.onPause と
+     * RoundCharmActivity.onResume でもフラグ自体を下ろす。
+     */
+    fun isLStandShowing(): Boolean {
+        if (!lStandActive) return false
+        val angle = hingeAngleDeg ?: return true
+        return angle > 35f && angle < 145f
+    }
+
+    /** L字スタンドの診断1行 (設定・現在角度・表示中か)。 */
+    fun lStandDiag(context: Context): String =
+        "L字スタンド: 設定=${if (lStandEnabled(context)) "ON" else "OFF"}" +
+            " / 角度=" + (hingeAngleDeg?.let { "%.0f度".format(it) }
+                ?: if (hingeSensorPresent == false) "センサーなし" else "未取得") +
+            " / 表示中=$lStandActive"
 
     // --- Muse側からのお知らせ (1.1 display.card) ---
     /** display.cardで届いた短いお知らせ。丸画面の下部カードに表示する。 */
@@ -356,6 +607,10 @@ object CharmRuntime {
     @Volatile var liveVideoWidth: Int = 0; private set
     @Volatile var liveVideoHeight: Int = 0; private set
     @Volatile var onVideoSurfaceAttached: (() -> Unit)? = null
+    // 3.9: ライブ映像Surfaceの所有者。丸画面(displayId=2)と
+    // L字スタンド(メイン画面)で付け外しが競合しないよう、
+    // 外すのは付けた側だけにする。
+    @Volatile private var videoSurfaceOwner: String? = null
 
     /** H.264デコーダ。丸画面のTextureView Surfaceへ直接描く。 */
     val h264Decoder: AndroidH264SurfaceDecoder by lazy {
@@ -374,7 +629,10 @@ object CharmRuntime {
         )
     }
 
-    fun attachVideoSurface(surface: Surface?) {
+    fun attachVideoSurface(surface: Surface?, owner: String = "round") {
+        if (surface == null && videoSurfaceOwner != null &&
+            videoSurfaceOwner != owner) return
+        videoSurfaceOwner = if (surface == null) null else owner
         h264Decoder.attachSurface(surface)
         if (surface != null) onVideoSurfaceAttached?.invoke()
     }
@@ -402,9 +660,9 @@ object CharmRuntime {
     fun connStateAgeMs(): Long =
         (SystemClock.elapsedRealtime() - connStateSinceElapsedMs).coerceAtLeast(0)
 
-    /** 接続遷移の診断文字列 (直近の遷移と各状態の滞在秒数)。 */
+    /** 接続遷移の診断文字列 (直近5件と現在状態。古い遷移は切る)。 */
     fun connDiag(): String {
-        val history = synchronized(connHistory) { connHistory.toList() }
+        val history = synchronized(connHistory) { connHistory.takeLast(5) }
         val current = "$connState ${connStateAgeMs() / 1000}秒"
         return if (history.isEmpty()) current
             else history.joinToString(" → ") + " → " + current
@@ -417,6 +675,9 @@ object CharmRuntime {
     fun addListener(listener: () -> Unit) { listeners.add(listener); listener() }
     fun removeListener(listener: () -> Unit) { listeners.remove(listener) }
     private fun notifyListeners() { listeners.forEach { runCatching { it() } } }
+
+    /** 外部の状態変化を画面へ反映させる。 */
+    fun pokeListeners() = notifyListeners()
 
     fun setState(state: ConnState, value: String) {
         if (state != connState) {
@@ -458,7 +719,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "2.6",
+            version = "5.0",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
@@ -468,7 +729,19 @@ object CharmRuntime {
                 " (再生中のプレイヤーがあるときだけ。プレイヤーの起動はできません)。" +
                 "スマホのライト (背面フラッシュ) は torch.on で点灯、torch.off で消灯、" +
                 "torch.status で状態確認ができます。「ライト付けて」「懐中電灯を消して」のような" +
-                "頼まれ方をしたら、このコマンドを使ってください。カメラ使用中は失敗することがあります。",
+                "頼まれ方をしたら、このコマンドを使ってください。カメラ使用中は失敗することがあります。" +
+                "カメラは camera.open でプレビューを開き、camera.shutter で撮影して" +
+                "端末のギャラリー (Pictures/まるチャーム) へローカル保存できます。" +
+                "プレビューは、L字スタンド表示中ならメイン画面の上半分に、" +
+                "それ以外は丸画面に出ます。" +
+                "「カメラ起動」「写真撮って」「シャッター」と頼まれたら使ってください。" +
+                "この写真は Muse へは送られません (見せながら質問とは別です)。" +
+                "通話中に「会話終了」「通話終了」「おしまい」と言われたら、" +
+                "長い返答をせず、すぐに call.hangup で通話を終了してください。" +
+                "なお接続できていないときは、端末内のローカル音声コマンドでも" +
+                "ライトとカメラを操作できるようになっています。" +
+                "本体をL字 (約90度) で置くと、メイン画面の上半分にも" +
+                "丸型のアバターが表示されます (L字スタンドモード)。",
         )
     }
 
@@ -539,4 +812,10 @@ object CharmRuntime {
     private const val KEY_WAKE_ENABLED = "wake_word_enabled"
     private const val KEY_WAKE_SENSITIVITY = "wake_word_sensitivity"
     private const val KEY_WAKE_CHARGING_ONLY = "wake_word_charging_only"
+    private const val KEY_WAKE_MIC_SOURCE = "wake_word_mic_source"
+    private const val KEY_MOTION_ENABLED = "avatar_motion_enabled"
+    private const val KEY_MOTION_STRENGTH = "avatar_motion_strength"
+    private const val KEY_FALL_EFFECT_ENABLED = "avatar_fall_effect_enabled"
+    private const val KEY_LOCAL_VOICE_ENABLED = "local_voice_commands_enabled"
+    private const val KEY_L_STAND_ENABLED = "l_stand_mode_enabled"
 }

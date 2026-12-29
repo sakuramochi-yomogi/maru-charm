@@ -9,13 +9,23 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.app.NotificationManager
+import android.graphics.Color
 import android.graphics.Rect
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.provider.Settings
 import android.text.InputType
+import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -33,6 +43,28 @@ class MainActivity : Activity() {
     private lateinit var avatarView: TextView
     private var torchView: TextView? = null
     private var wakeView: TextView? = null
+    private var wakeTestView: TextView? = null
+    private var localView: TextView? = null
+    private var lStandLabel: TextView? = null
+    private var normalScroll: ScrollView? = null
+    private var lStandRoot: View? = null
+    private var lStandAvatarView: LStandAvatarView? = null
+    private var lStandBuildError: String? = null
+    private var lCallButton: Button? = null
+    private var lTorchButton: Button? = null
+    private var lCameraButton: Button? = null
+    private var lShutterButton: Button? = null
+    private var lStandStatusLabel: TextView? = null
+    // 3.9 L字スタンド: 開閉角度はメイン画面が前面の間だけ監視する
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var mainResumed = false
+    private var hingeSensorManager: SensorManager? = null
+    private var hingeRegistered = false
+    private var currentHingeAngle: Float? = null
+    private var lStandActive = false
+    private var lStandCandidateSinceMs = 0L
+    private var lStandSuppressed = false
+    private var lStandManualHold = false
     private var refreshBatteryLabel: (() -> Unit)? = null
     private lateinit var twoFactorBox: LinearLayout
     private var twoFactorMode = false
@@ -43,7 +75,34 @@ class MainActivity : Activity() {
             if (::avatarView.isInitialized) avatarView.text = CharmRuntime.avatarStatus
             torchView?.text = CharmRuntime.torchStatus
             wakeView?.text = CharmRuntime.wakeStatus
+            wakeTestView?.text = wakeTestText()
+            localView?.text = CharmRuntime.localStatus
+            refreshLStandLabels()
+            if (lStandActive) lStandAvatarView?.refresh()
         }
+    }
+
+    /** 4.8 Hey Muse テスト表示: スコアが境目に届くか目で分かるように。 */
+    private fun wakeTestText(): String {
+        val cutoff = CharmRuntime.wakeCutoff(this)
+        val peak = CharmRuntime.wakePeakScore
+        // 5.0: 境目と比較されるのは直近5回平均。バーも平均で出す。
+        val mean = CharmRuntime.wakeMeanScore
+        val ratio = if (cutoff > 0f) (mean / cutoff).coerceIn(0f, 1f) else 0f
+        val filled = (ratio * 10).toInt()
+        val bar = "█".repeat(filled) + "░".repeat(10 - filled)
+        return "テスト表示: ${if (CharmRuntime.wakeListening) "聞き取り中" else "停止中"}" +
+            " / 感度=${CharmRuntime.wakeSensitivityLabel(this)}" +
+            "\nスコア 直近=${"%.2f".format(CharmRuntime.wakeLastScore)}" +
+            " ピーク=${"%.2f".format(peak)} 平均5回=${"%.2f".format(mean)}" +
+            " 境目=${"%.2f".format(cutoff)}" +
+            "\n平均/境目 [$bar]" +
+            "\n音源=${CharmRuntime.wakeSourceName}" +
+            " 入力ピーク直近10秒=${CharmRuntime.wakeInputPeak}" +
+            " 最大=${CharmRuntime.wakeInputPeakMax}" +
+            " 増幅=${"%.1f".format(CharmRuntime.wakeGain)}倍" +
+            " 検出=${CharmRuntime.wakeDetectCount}回" +
+            "\n「Hey Muse」と言って平均が境目を超えるか見てね"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -91,11 +150,15 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 2.6", 24f))
+        root.addView(label("まるチャーム 5.0", 24f))
         root.addView(
             label(
                 "Libero Flipの丸画面に自分のMuseアバターを表示して、タップで音声/動画通話、音量下長押しでカメラ質問ができる試作だよ。音量の短押しは通常の音量調整だよ。" +
                     "通話中に「ライト付けて」と言うとスマホのライトも点けられるよ。" +
+                    "接続できてないときは Hey Muse のあと端末の中で聞き取って、" +
+                    "ライトやカメラをローカルで操作できるよ。" +
+                    "本体を傾けるとアバターがその方向へ走って、強く振ると転ぶよ。" +
+                    "本体をL字 (約90度) で置くと、メイン画面の上半分に丸型チャームが出るよ。" +
                     "まるガジェットとは別アプリだから、並べて使えるよ。",
                 14f,
             )
@@ -165,12 +228,16 @@ class MainActivity : Activity() {
         val zoomLabel = label("", 14f)
         fun refreshZoom() {
             zoomLabel.text = "いま: ${CharmRuntime.liveZoomLabel(this)}" +
-                "（小=全体が収まる / 中=おすすめ / 大=アップで端が切れる）"
+                "（全体=引きで全部収まる / 小=全体が収まる / 中=おすすめ / 大=アップで端が切れる）"
         }
         refreshZoom()
         root.addView(zoomLabel)
-        root.addView(button("表示倍率を切り替える（小 → 中 → 大）") {
-            val next = (CharmRuntime.liveZoomLevel(this) + 1) % 3
+        root.addView(button("表示倍率を切り替える（全体 → 小 → 中 → 大）") {
+            // 4.7: 全体(0.60)を追加して4段階。保存値は既存の意味を
+            // 変えないよう 全体=3 のため、順序は明示的に回す
+            val next = when (CharmRuntime.liveZoomLevel(this)) {
+                3 -> 0; 0 -> 1; 1 -> 2; else -> 3
+            }
             CharmRuntime.setLiveZoomLevel(this, next)
             refreshZoom()
             toast("表示倍率を「${CharmRuntime.liveZoomLabel(this)}」にしたよ")
@@ -279,12 +346,15 @@ class MainActivity : Activity() {
         )
         wakeView = label(CharmRuntime.wakeStatus, 14f)
         root.addView(wakeView)
+        wakeTestView = label(wakeTestText(), 14f)
+        root.addView(wakeTestView)
         val wakeSettingLabel = label("", 14f)
         fun refreshWakeSetting() {
             wakeSettingLabel.text =
                 "いま: ${if (CharmRuntime.wakeEnabled(this)) "ON" else "OFF"}" +
                     " / 感度=${CharmRuntime.wakeSensitivityLabel(this)}" +
-                    " / ${if (CharmRuntime.wakeChargingOnly(this)) "充電中のみ" else "常時"}"
+                    " / ${if (CharmRuntime.wakeChargingOnly(this)) "充電中のみ" else "常時"}" +
+                    " / マイク=${CharmRuntime.wakeMicSourceLabel(this)}"
         }
         refreshWakeSetting()
         root.addView(wakeSettingLabel)
@@ -311,6 +381,14 @@ class MainActivity : Activity() {
             LinkForegroundService.refreshWake(this)
             toast("感度を「${CharmRuntime.wakeSensitivityLabel(this)}」にしたよ。" +
                 "高いほど拾うけど誤反応も増えるよ")
+        })
+        root.addView(button("マイク音源を切り替える（自動 → MIC固定 → 音声認識用固定）") {
+            val next = (CharmRuntime.wakeMicSource(this) + 1) % 3
+            CharmRuntime.setWakeMicSource(this, next)
+            refreshWakeSetting()
+            LinkForegroundService.refreshWake(this)
+            toast("マイク音源を「${CharmRuntime.wakeMicSourceLabel(this)}」にしたよ。" +
+                "テスト表示の入力ピークが大きい方が拾いやすいよ")
         })
         root.addView(button("充電中のみ / 常時を切り替える") {
             val next = !CharmRuntime.wakeChargingOnly(this)
@@ -376,6 +454,121 @@ class MainActivity : Activity() {
             } else {
                 toast("このAndroidでは追加の許可はいらないよ")
             }
+        })
+
+        root.addView(label("オフライン音声コマンド（ローカル）", 18f))
+        root.addView(
+            label(
+                "ONのとき、Hey Muse のあと接続できていない (オフライン/接続が遅い) 場合は" +
+                    "端末の中の音声認識で聞き取って、「ライト付けて」「ライト消して」" +
+                    "「カメラ起動」「写真撮って」をその場で実行するよ。ネットワークが無くても動くよ。" +
+                    "カメラで撮った写真はギャラリー (Pictures/まるチャーム) に保存されて、" +
+                    "Museには送られないよ。プレビュー中は「シャッター」「撮って」で撮影、" +
+                    "「閉じて」で戻れるよ。接続できているときは今までどおり通話が始まって、" +
+                    "通話中に「カメラ起動」「シャッター」と言うと Muse 経由で同じローカル保存になるよ。" +
+                    "効いたときは高めの2音チャイムと丸画面のお知らせで分かるよ。デフォルトONだよ。",
+                14f,
+            )
+        )
+        localView = label(CharmRuntime.localStatus, 14f)
+        root.addView(localView)
+        val localSettingLabel = label("", 14f)
+        fun refreshLocalSetting() {
+            localSettingLabel.text =
+                "いま: ${if (CharmRuntime.localVoiceEnabled(this)) "ON" else "OFF"}"
+        }
+        refreshLocalSetting()
+        root.addView(localSettingLabel)
+        root.addView(button("ローカル音声コマンド ON / OFF を切り替える") {
+            val next = !CharmRuntime.localVoiceEnabled(this)
+            CharmRuntime.setLocalVoiceEnabled(this, next)
+            refreshLocalSetting()
+            toast(if (next)
+                "ローカル音声コマンドをONにしたよ。オフラインでもライトとカメラが使えるよ"
+            else "ローカル音声コマンドをOFFにしたよ")
+        })
+
+        root.addView(label("L字スタンドモード", 18f))
+        root.addView(
+            label(
+                "本体を机にL字 (約90度) で置くと、正面を向くメイン画面の" +
+                    "上半分に大きな丸型チャームが自動で出るよ。下半分は" +
+                    "通話・ライト・カメラ・閉じるボタンだよ。開閉角度は" +
+                    "この画面が前面にある間だけ見て、画面OFFや他のアプリでは" +
+                    "監視を止めるよ (WakeLockは使わないよ)。45〜135度が" +
+                    "約0.5秒続くと始まって、35度以下か145度以上に開閉すると" +
+                    "自動で通常画面へ戻るよ。手動で閉じたときは、同じ開閉の" +
+                    "間は勝手に出直さないよ。デフォルトONだよ。",
+                14f,
+            )
+        )
+        lStandLabel = label("", 14f)
+        root.addView(lStandLabel)
+        root.addView(button("L字スタンドモード ON / OFF を切り替える") {
+            val next = !CharmRuntime.lStandEnabled(this)
+            CharmRuntime.setLStandEnabled(this, next)
+            if (!next && lStandActive) exitLStandMode(manual = false)
+            if (next) {
+                lStandSuppressed = false
+                lStandCandidateSinceMs = 0L
+                currentHingeAngle?.let { onHingeAngle(it) }
+            }
+            refreshLStandLabels()
+            toast(if (next)
+                "L字スタンドモードをONにしたよ。本体をL字にしてみてね"
+            else "L字スタンドモードをOFFにしたよ")
+        })
+        root.addView(button("L字スタンドを今すぐ開く") {
+            enterLStandMode(manual = true)
+        })
+
+        root.addView(label("アバターの動き", 18f))
+        root.addView(
+            label(
+                "丸画面で本体を傾けると、アバターがその方向へ走るように移動して" +
+                    "弾むよ。強く振ると転んで、少し寝転がってから起き上がるよ。" +
+                    "静止すれば中央へ戻るよ。通話中は控えめに、カメラや写真の" +
+                    "画面では止まるよ。センサーは丸画面を表示している間だけ使うよ。",
+                14f,
+            )
+        )
+        val motionLabel = label("", 14f)
+        fun refreshMotion() {
+            motionLabel.text =
+                "いま: ${if (CharmRuntime.motionEnabled(this)) "ON" else "OFF"}" +
+                    " / 強さ=${CharmRuntime.motionStrengthLabel(this)}" +
+                    " / 転倒エフェクト=${if (CharmRuntime.fallEffectEnabled(this)) "ON" else "OFF"}"
+        }
+        refreshMotion()
+        root.addView(motionLabel)
+        root.addView(button("アバターの動き ON / OFF を切り替える") {
+            val next = !CharmRuntime.motionEnabled(this)
+            CharmRuntime.setMotionEnabled(this, next)
+            refreshMotion()
+            toast(if (next)
+                "動きをONにしたよ。丸画面で本体を傾けてみてね"
+            else "動きをOFFにしたよ")
+        })
+        root.addView(button("転んだときのエフェクト ON / OFF を切り替える") {
+            val next = !CharmRuntime.fallEffectEnabled(this)
+            CharmRuntime.setFallEffectEnabled(this, next)
+            refreshMotion()
+            toast(if (next) "転倒エフェクトをONにしたよ。強く振ってみてね"
+            else "転倒エフェクトをOFFにしたよ")
+        })
+        root.addView(
+            label(
+                "転んだときは顔に重ねず、頭の上で回る星と汗マーク、" +
+                    "倒れた場所の衝撃線が出るよ。アバターが変わっても" +
+                    "ズレないよ。",
+                14f,
+            )
+        )
+        root.addView(button("動きの強さを切り替える（弱 → 標準 → 強）") {
+            val next = (CharmRuntime.motionStrength(this) + 1) % 3
+            CharmRuntime.setMotionStrength(this, next)
+            refreshMotion()
+            toast("動きの強さを「${CharmRuntime.motionStrengthLabel(this)}」にしたよ")
         })
 
         root.addView(label("1. SDKトークン", 18f))
@@ -485,17 +678,49 @@ class MainActivity : Activity() {
             CharmRuntime.markUserStopped(this, true)
             LinkForegroundService.stop(this)
         })
-        root.addView(button("診断情報をコピー") {
+        // 診断コピーはボタン1つに統一。通常タップは要点だけ、長押しで詳細。
+        fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            // 閉じたままの状態は丸画面の診断に残らないため、コピー時点の
-            // Hey Muse 環境・遷移を追記する (2.6)
-            val text = CharmRuntime.loadDiagnostics(this) +
-                "\n--- コピー時点 (2.6) ---" +
-                "\n接続状態: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
-                "\nHey Muse: ${CharmRuntime.wakeDiag(this)}"
+            val text = buildString {
+                appendLine("まるチャーム診断 5.0" +
+                    if (detailed) " (詳細)" else " (要点)")
+                appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
+                    (if (detailed) {
+                        " / 再接続キック: ${CharmRuntime.reconnectInfo}"
+                    } else "") +
+                    " / 遷移: ${CharmRuntime.connDiag()}")
+                appendLine("アバター: ${CharmRuntime.avatarStatus}" +
+                    " / 通話: ${CharmRuntime.callPhase} ${CharmRuntime.callStatus}")
+                if (detailed) {
+                    appendLine("写真送信: ${CharmRuntime.photoDiag}" +
+                        " / 字幕購読: ${CharmRuntime.subtitleDiag}")
+                }
+                appendLine("ローカル音声: ${CharmRuntime.localStatus}" +
+                    " / 直近=${CharmRuntime.localDiag}")
+                appendLine("ライト: ${CharmRuntime.torchStatus}")
+                appendLine("Hey Muse: " +
+                    CharmRuntime.wakeDiag(this@MainActivity, detailed = detailed))
+                appendLine(CharmRuntime.lStandDiag(this@MainActivity))
+                appendLine(lStandAvatarView?.diagText()
+                    ?: "L字表示: 生成できてないよ" +
+                        (lStandBuildError?.let { " (理由: $it)" } ?: ""))
+                append("端末: ${android.os.Build.MANUFACTURER} " +
+                    "${android.os.Build.MODEL} / Android " +
+                    "${android.os.Build.VERSION.RELEASE} " +
+                    "(SDK ${android.os.Build.VERSION.SDK_INT})")
+            }
             clipboard.setPrimaryClip(
                 ClipData.newPlainText("まるチャーム診断", text))
-            toast("診断情報をコピーしたよ")
+            toast(if (detailed) "詳細診断をコピーしたよ"
+                else "診断情報をコピーしたよ (要点だけ)")
+        }
+        root.addView(button("診断情報をコピー（長押しで詳細）") {
+            copyDiagnostics(detailed = false)
+        }.apply {
+            setOnLongClickListener {
+                copyDiagnostics(detailed = true)
+                true
+            }
         })
         root.addView(button("バッテリー設定を開く(「制限なし」がおすすめ)") {
             startActivity(
@@ -515,9 +740,338 @@ class MainActivity : Activity() {
         )
 
         TorchController.ensureCallback(this)
-        setContentView(ScrollView(this).apply { addView(root) })
+        normalScroll = ScrollView(this).apply { addView(root) }
+        // 4.1: L字画面の生成に失敗しても通常画面は必ず出す。
+        // 4.2: 空のViewだとL字で真っ黒になるため、理由と閉じるボタンの
+        // あるフォールバック画面にする。
+        lStandRoot = runCatching { buildLStandRoot() }
+            .getOrElse { e ->
+                lStandBuildError = "${e.javaClass.simpleName}: ${e.message}"
+                buildLStandFallbackRoot()
+            }
+            .apply { visibility = View.GONE }
+        setContentView(FrameLayout(this).apply {
+            addView(normalScroll, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(lStandRoot, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+        })
+        refreshLStandLabels()
         CharmRuntime.addListener(runtimeListener)
         CharmRuntime.ensureConnected(this)
+    }
+
+
+    // --- L字スタンドモード (3.9) ---
+    // メイン画面 (displayId=0) 内の全画面ビュー切替として実装し、
+    // 丸画面専用の RoundCharmActivity は使い回さない。
+
+    private val hingeListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val angle = event.values.getOrNull(0) ?: return
+            // 4.1: 角度判定側の例外で起動を止めない
+            runOnUiThread { runCatching { onHingeAngle(angle) } }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    private val lStandCandidateCheck = object : Runnable {
+        override fun run() {
+            if (!mainResumed || lStandActive) return
+            val angle = currentHingeAngle ?: return
+            if (!CharmRuntime.lStandEnabled(this@MainActivity) ||
+                lStandSuppressed) return
+            if (angle in 45f..135f &&
+                lStandCandidateSinceMs != 0L &&
+                System.currentTimeMillis() - lStandCandidateSinceMs >= 500) {
+                enterLStandMode(manual = false)
+                return
+            }
+            if (lStandCandidateSinceMs != 0L) {
+                mainHandler.postDelayed(this, 100)
+            }
+        }
+    }
+
+    private fun registerHingeSensor() {
+        if (hingeRegistered) return
+        val manager = getSystemService(Context.SENSOR_SERVICE)
+            as? SensorManager
+        hingeSensorManager = manager
+        val sensor = manager?.getDefaultSensor(Sensor.TYPE_HINGE_ANGLE)
+        CharmRuntime.setLStandState(
+            lStandActive, currentHingeAngle, sensor != null)
+        if (sensor == null) {
+            refreshLStandLabels()
+            return
+        }
+        hingeRegistered = manager.registerListener(
+            hingeListener, sensor, SensorManager.SENSOR_DELAY_UI)
+        refreshLStandLabels()
+    }
+
+    private fun unregisterHingeSensor() {
+        if (hingeRegistered) {
+            hingeSensorManager?.unregisterListener(hingeListener)
+            hingeRegistered = false
+        }
+    }
+
+    /**
+     * 開閉角度の判定 (ヒステリシス付き)。
+     * 開始: 45〜135度が約0.5秒続く。終了: 35度以下 / 145度以上。
+     * 手動で閉じたら、終了しきい値を越えるまで再表示しない。
+     */
+    private fun onHingeAngle(angle: Float) {
+        currentHingeAngle = angle
+        CharmRuntime.setLStandState(lStandActive, angle, true)
+        refreshLStandLabels()
+        if (!mainResumed) return
+        if (lStandActive) {
+            if (angle in 45f..135f) lStandManualHold = false
+            if (!lStandManualHold && (angle <= 35f || angle >= 145f)) {
+                exitLStandMode(manual = false)
+            }
+            return
+        }
+        if (lStandSuppressed) {
+            if (angle <= 35f || angle >= 145f) lStandSuppressed = false
+            lStandCandidateSinceMs = 0L
+            return
+        }
+        if (!CharmRuntime.lStandEnabled(this)) {
+            lStandCandidateSinceMs = 0L
+            return
+        }
+        if (angle in 45f..135f) {
+            val now = System.currentTimeMillis()
+            if (lStandCandidateSinceMs == 0L) {
+                lStandCandidateSinceMs = now
+                mainHandler.removeCallbacks(lStandCandidateCheck)
+                mainHandler.postDelayed(lStandCandidateCheck, 100)
+            } else if (now - lStandCandidateSinceMs >= 500) {
+                enterLStandMode(manual = false)
+            }
+        } else {
+            lStandCandidateSinceMs = 0L
+            mainHandler.removeCallbacks(lStandCandidateCheck)
+        }
+    }
+
+    private fun enterLStandMode(manual: Boolean) {
+        if (lStandActive) return
+        lStandActive = true
+        lStandCandidateSinceMs = 0L
+        mainHandler.removeCallbacks(lStandCandidateCheck)
+        // 手動で開いた場合、角度が範囲内なら自動終了を有効にし、
+        // 範囲外 (平ら等) なら手動で閉じるまで出し続ける。
+        val angle = currentHingeAngle
+        lStandManualHold = manual && (angle == null || angle !in 45f..135f)
+        normalScroll?.visibility = View.GONE
+        lStandRoot?.visibility = View.VISIBLE
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        CharmRuntime.setLStandState(true, currentHingeAngle, null)
+        CharmRuntime.ensureConnected(this)
+        // 4.1: L字表示開始で例外が出たら通常画面へ戻す (アプリを落とさない)
+        val avatar = lStandAvatarView
+        val startResult = if (avatar == null) {
+            // 4.3: 生成時の元のエラー (lStandBuildError) を上書きしない。
+            Result.failure(IllegalStateException(
+                lStandBuildError ?: "L字表示を生成できてないよ"))
+        } else {
+            runCatching { avatar.start() }
+        }
+        if (startResult.isFailure) {
+            val e = startResult.exceptionOrNull()
+            if (avatar != null) {
+                lStandBuildError = "${e?.javaClass?.simpleName}: ${e?.message}"
+            }
+            toast("L字表示を開始できなかったよ ($lStandBuildError)")
+            lStandActive = false
+            lStandSuppressed = true
+            lStandRoot?.visibility = View.GONE
+            normalScroll?.visibility = View.VISIBLE
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+            CharmRuntime.setLStandState(false, currentHingeAngle, null)
+        }
+        refreshLStandLabels()
+    }
+
+    private fun exitLStandMode(manual: Boolean) {
+        if (!lStandActive) return
+        val angle = currentHingeAngle
+        // 手動で閉じたら、同じ開閉の間 (終了しきい値を越えるまで)
+        // 勝手に再表示しない。
+        if (manual && angle != null && angle > 35f && angle < 145f) {
+            lStandSuppressed = true
+        }
+        lStandActive = false
+        lStandManualHold = false
+        lStandCandidateSinceMs = 0L
+        lStandAvatarView?.stop()
+        lStandRoot?.visibility = View.GONE
+        normalScroll?.visibility = View.VISIBLE
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        CharmRuntime.setLStandState(false, currentHingeAngle, null)
+        refreshLStandLabels()
+    }
+
+    private fun refreshLStandLabels() {
+        val angleText = currentHingeAngle?.let { "%.0f度".format(it) }
+            ?: if (CharmRuntime.hingeSensorPresent == false)
+                "センサーなし (手動ボタンで開けるよ)" else "未取得"
+        lStandLabel?.text =
+            "いま: ${if (CharmRuntime.lStandEnabled(this)) "ON" else "OFF"}" +
+                " / 角度=$angleText" +
+                " / 表示中=${if (lStandActive) "はい" else "いいえ"}"
+        lStandStatusLabel?.text =
+            "L字スタンド / 角度=$angleText / ${CharmRuntime.status}"
+        lCallButton?.text = if (CharmRuntime.inCall)
+            "通話を終わる" else "通話を始める"
+        val torchOn = CharmRuntime.torchOn == true
+        lTorchButton?.text = if (torchOn) "ライトを消す" else "ライトを点ける"
+        lTorchButton?.setTextColor(
+            if (torchOn) Color.rgb(255, 220, 90) else Color.WHITE)
+        val cameraOpen = lStandAvatarView?.cameraOpen == true
+        lCameraButton?.text = if (cameraOpen) "カメラを閉じる" else "カメラ起動"
+        lShutterButton?.visibility = if (cameraOpen) View.VISIBLE else View.GONE
+    }
+
+    /** L字画面の生成に失敗したときの代替画面 (真っ黒にしない)。 */
+    private fun buildLStandFallbackRoot(): View {
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(48, 48, 48, 48)
+            addView(TextView(this@MainActivity).apply {
+                text = "L字表示を生成できなかったよ\n" +
+                    (lStandBuildError ?: "") +
+                    "\n診断情報をコピーして送ってね"
+                textSize = 18f
+                setTextColor(Color.WHITE)
+            })
+            addView(Button(this@MainActivity).apply {
+                text = "L字モードを閉じる"
+                textSize = 20f
+                setOnClickListener { exitLStandMode(manual = true) }
+            })
+        }
+    }
+
+    /** 上半分=丸型チャーム、下半分=操作ボタンのL字画面を作る。 */
+    private fun buildLStandRoot(): View {
+        val avatar = LStandAvatarView(this)
+        lStandAvatarView = avatar
+        avatar.onCameraStateChanged = { runOnUiThread { refreshLStandLabels() } }
+        avatar.onStatusMessage = { message -> toast(message) }
+
+        fun bigButton(text: String, action: () -> Unit) = Button(this).apply {
+            this.text = text
+            textSize = 20f
+            minHeight = 150
+            setTextColor(Color.WHITE)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(38, 38, 42))
+                cornerRadius = 36f
+                setStroke(2, Color.rgb(90, 90, 100))
+            }
+            setOnClickListener { action() }
+        }
+        fun row(vararg buttons: Button) = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            buttons.forEach { button ->
+                addView(button, LinearLayout.LayoutParams(
+                    0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f,
+                ).apply { setMargins(10, 10, 10, 10) })
+            }
+        }
+
+        lCallButton = bigButton("通話を始める") {
+            if (!CharmRuntime.inCall &&
+                checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
+                PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(
+                    arrayOf(Manifest.permission.RECORD_AUDIO), 2)
+                toast("先にマイクを許可してね")
+                return@bigButton
+            }
+            CharmRuntime.ensureConnected(this, force = true)
+            LinkForegroundService.toggleCall(this)
+        }
+        lTorchButton = bigButton("ライトを点ける") {
+            if (avatar.cameraOpen) {
+                toast("カメラを開いている間はライトを操作できないよ")
+                return@bigButton
+            }
+            val target = CharmRuntime.torchOn != true
+            try {
+                TorchController.setTorch(this, target)
+                toast(if (target) "ライトを点けたよ" else "ライトを消したよ")
+            } catch (e: Exception) {
+                toast(e.message ?: "ライトを操作できなかったよ")
+            }
+            refreshLStandLabels()
+        }
+        lCameraButton = bigButton("カメラ起動") {
+            if (avatar.cameraOpen) {
+                avatar.closeCameraMode()
+            } else if (checkSelfPermission(Manifest.permission.CAMERA) !=
+                PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(arrayOf(Manifest.permission.CAMERA), 3)
+                toast("先にカメラを許可してね")
+            } else {
+                avatar.openCameraMode()
+            }
+            refreshLStandLabels()
+        }
+        val closeButton = bigButton("L字モードを閉じる") {
+            exitLStandMode(manual = true)
+        }
+        lShutterButton = bigButton("シャッター（端末へ保存）") {
+            avatar.capturePhoto()
+        }.apply { visibility = View.GONE }
+
+        val lower = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            setPadding(36, 24, 36, 36)
+            lStandStatusLabel = TextView(this@MainActivity).apply {
+                textSize = 16f
+                setTextColor(Color.WHITE)
+                gravity = android.view.Gravity.CENTER
+                setPadding(0, 8, 0, 16)
+            }
+            addView(lStandStatusLabel)
+            addView(row(lCallButton!!, lTorchButton!!))
+            addView(row(lCameraButton!!, closeButton))
+            addView(lShutterButton, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(10, 10, 10, 10) })
+        }
+
+        return LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.BLACK)
+            // 上半分 (ヒンジより上) に丸型チャーム、下半分に操作ボタン
+            addView(avatar, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(lower, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onBackPressed() {
+        if (lStandActive) {
+            exitLStandMode(manual = true)
+        } else {
+            super.onBackPressed()
+        }
     }
 
     private fun onPaired() {
@@ -558,12 +1112,46 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        mainResumed = true
         // 電池・ロック画面表示の設定から戻ってきたら表示を更新する
         refreshBatteryLabel?.invoke()
-        if (display?.displayId != 2) CharmRuntime.ensureConnected(this)
+        if (display?.displayId != 2) {
+            CharmRuntime.ensureConnected(this)
+            registerHingeSensor()
+            val angle = currentHingeAngle
+            if (lStandActive && !lStandManualHold && angle != null &&
+                (angle <= 35f || angle >= 145f)) {
+                exitLStandMode(manual = false)
+            } else if (lStandActive) {
+                // 4.6: onPauseで下ろした表示中フラグを戻す
+                CharmRuntime.setLStandState(true, currentHingeAngle, null)
+                lStandAvatarView?.start()
+            }
+        }
+    }
+
+    override fun onPause() {
+        mainResumed = false
+        // 前面でない間は開閉角度の監視を必ず止める (WakeLockも使わない)
+        unregisterHingeSensor()
+        lStandCandidateSinceMs = 0L
+        mainHandler.removeCallbacks(lStandCandidateCheck)
+        if (lStandActive) lStandAvatarView?.stop()
+        // 4.6: メイン画面が前面でない間は「L字表示中」ではない。
+        // L字のまま本体を閉じると角度の終了判定を通らずフラグが残り、
+        // 閉じた状態の音声カメラ宛先と Hey Muse の丸画面起動を
+        // 邪魔していた (4.5実機)。ローカルの lStandActive は残し、
+        // 開き直したとき onResume で表示中フラグを戻す。
+        CharmRuntime.setLStandState(false, currentHingeAngle, null)
+        super.onPause()
     }
 
     override fun onDestroy() {
+        mainResumed = false
+        unregisterHingeSensor()
+        mainHandler.removeCallbacks(lStandCandidateCheck)
+        lStandAvatarView?.stop()
+        CharmRuntime.setLStandState(false, currentHingeAngle, null)
         CharmRuntime.removeListener(runtimeListener)
         executor.shutdownNow()
         super.onDestroy()

@@ -1,7 +1,10 @@
 package jp.maruclaude.charm
 
 import android.app.ActivityOptions
+import android.app.Notification
+import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -171,7 +174,14 @@ object CharmCommands {
         "media.now_playing" to "再生中の曲名・アーティストと再生状態を返します。",
     )
 
-    fun create(context: Context): List<Command> {
+    /**
+     * onHangupRequest は常駐サービス側の通話終了処理 (4.5 call.hangup)。
+     * 通話中なら終了して true、通話していなければ false を返す。
+     */
+    fun create(
+        context: Context,
+        onHangupRequest: () -> Boolean = { false },
+    ): List<Command> {
         val app = context.applicationContext
         val displayCard = Command(
             name = "display.card",
@@ -225,9 +235,137 @@ object CharmCommands {
                 description = "スマホのライトが点いているか消えているかを返します。",
             ) { _ -> TorchController.status(app) },
         )
+        // ローカル保存カメラ (3.3)。オンラインで「カメラ起動」
+        // 「シャッター」と言われたら、丸画面プレビューを開いて撮影し、
+        // 端末のギャラリーへ保存する。写真は Muse へ送らない。
+        val camera = listOf(
+            Command(
+                name = "camera.open",
+                description = "カメラプレビューを開きます (L字スタンド表示中は" +
+                    "メイン画面の上半分、それ以外は丸画面)。" +
+                    "「カメラ起動」「カメラ開いて」と頼まれたら使ってください。" +
+                    "撮影は camera.shutter で、写真は端末のギャラリー" +
+                    " (Pictures/まるチャーム) にローカル保存され、Museへは送られません。",
+            ) { _ -> requestLocalCamera(app, "open") },
+            Command(
+                name = "camera.shutter",
+                description = "カメラで撮影して端末のギャラリー" +
+                    " (Pictures/まるチャーム) へローカル保存します。" +
+                    "「シャッター」「写真撮って」と頼まれたら使ってください。" +
+                    "プレビューが開いていなければ開いてから撮ります。" +
+                    "写真は Muse へ送られません。",
+            ) { _ -> requestLocalCamera(app, "shutter") },
+        )
+        // 通話終了 (4.5)。通話中に「会話終了」「おしまい」と
+        // 言われたら、Muse側からこのコマンドで切れるようにする。
+        // 端末側でも字幕購読の自分の発話から同じ言葉を拾って切る
+        // (CallController) ので、二重に来ても問題ない。
+        val call = listOf(
+            Command(
+                name = "call.hangup",
+                description = "いまの音声/動画通話を終了します。" +
+                    "通話中に「会話終了」「通話終了」「おしまい」と" +
+                    "言われたら、長い返答をせずすぐに使ってください。",
+            ) { _ ->
+                val ended = onHangupRequest()
+                JSONObject().put("call", if (ended) "ended" else "not_in_call")
+            },
+        )
         TorchController.ensureCallback(app)
-        return listOf(displayCard) + media + torch
+        return listOf(displayCard) + media + torch + camera + call
     }
+
+    /**
+     * ローカルカメラ依頼を置く (3.3、4.5で宛先振り分け)。
+     * L字スタンド表示中はメイン画面の LStandAvatarView が受け取るので
+     * 丸画面 (displayId=2) は起動しない。それ以外は丸画面を起こす。
+     * 丸画面が裏・ロック中でも開けるよう、素の startActivity だけでなく
+     * Hey Muse と同じフルスクリーン通知経路も併用する (4.5、Gemini指摘。
+     * Android 15 のバックグラウンド起動制限対策)。
+     * ただし丸画面が既に前面のときはどちらも投げない (4.7)。投げると
+     * 前面の RoundCharmActivity に onPause が一瞬走り、開いた直後の
+     * カメラを onPause 側が閉じてしまうため (閉じた状態で音声カメラが
+     * 起動しない原因)。前面なら依頼を置くだけで画面側が受け取る。
+     */
+    private fun requestLocalCamera(context: Context, action: String): JSONObject {
+        if (!CharmRuntime.localVoiceEnabled(context)) {
+            throw CommandFailure(
+                "disabled",
+                "ローカル音声コマンドがOFFになっています。" +
+                    "まるチャームのメイン画面でONにしてください",
+            )
+        }
+        val forLStand = CharmRuntime.isLStandShowing()
+        CharmRuntime.requestLocalCamera(action)
+        CharmRuntime.setLocalStatus(
+            if (action == "shutter") {
+                "ローカル音声: 撮影して端末に保存するよ"
+            } else {
+                "ローカル音声: カメラを開くよ"
+            })
+        val roundFront = !forLStand && CharmRuntime.roundResumed
+        CharmRuntime.setLocalDiag(
+            "コマンド=camera.$action / 結果=" + when {
+                forLStand -> "L字画面へ依頼"
+                roundFront -> "丸画面へ依頼 (前面のため起動通知なし)"
+                else -> "丸画面へ依頼"
+            })
+        if (!forLStand && !CharmRuntime.roundResumed) {
+            showRoundScreenForCamera(context, action)
+        }
+        return JSONObject()
+            .put("camera", action)
+            .put("display", if (forLStand) "lstand" else "round")
+            .put("saveTo", "Pictures/まるチャーム")
+            .put("sentToMuse", false)
+    }
+
+    /** 丸画面をフルスクリーン通知+直接起動の両経路で起こす (4.5)。 */
+    private fun showRoundScreenForCamera(context: Context, action: String) {
+        val intent = Intent(context, RoundCharmActivity::class.java).apply {
+            putExtra(RoundCharmActivity.EXTRA_ROUTE, "command/camera.$action")
+            addFlags(
+                Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP,
+            )
+        }
+        val options = runCatching {
+            ActivityOptions.makeBasic()
+                .setLaunchDisplayId(ROUND_DISPLAY_ID).toBundle()
+        }.getOrNull()
+        // フルスクリーン通知 (ロック画面表示の正式な経路)。
+        // RoundCharmActivity は showWhenLocked / turnScreenOn 付き。
+        runCatching {
+            val manager = context.getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(
+                NotificationChannel(
+                    CAMERA_CHANNEL, "カメラ起動",
+                    NotificationManager.IMPORTANCE_HIGH)
+            )
+            val fullScreen = PendingIntent.getActivity(
+                context, 2, intent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                options,
+            )
+            val notification = Notification.Builder(context, CAMERA_CHANNEL)
+                .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                .setContentTitle("まるチャーム")
+                .setContentText(
+                    if (action == "shutter") "写真を撮るよ" else "カメラを開くよ")
+                .setCategory(Notification.CATEGORY_CALL)
+                .setVisibility(Notification.VISIBILITY_PUBLIC)
+                .setFullScreenIntent(fullScreen, true)
+                .setAutoCancel(true)
+                .build()
+            manager.notify(CAMERA_NOTIFICATION_ID, notification)
+        }
+        // 直接起動も試みる (丸画面表示中・許可がある端末ではこちらが速い)
+        runCatching { context.startActivity(intent, options) }
+            .onFailure { runCatching { context.startActivity(intent) } }
+    }
+
+    private const val CAMERA_CHANNEL = "camera-open"
+    private const val CAMERA_NOTIFICATION_ID = 4206
 
     /** 通知アクセス (音楽連携の許可) が有効か。 */
     fun hasMediaAccess(context: Context): Boolean =

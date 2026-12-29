@@ -15,7 +15,9 @@ import android.net.Network
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.Manifest
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import jp.nuits.muse.protocol.AvatarSync
 import jp.nuits.muse.protocol.ChatMessage
@@ -54,6 +56,8 @@ class LinkForegroundService : Service() {
     }
     @Volatile private var lastWakeAtMs: Long = 0
     private var wakeCallJob: Job? = null
+    // 3.3: オフライン時のローカル音声コマンド聞き取り (メインスレッド)。
+    private var localVoiceListener: LocalVoiceListener? = null
 
     @Volatile private var stoppedByUser = false
     private var photoJob: Job? = null
@@ -161,20 +165,38 @@ class LinkForegroundService : Service() {
      * (寝てる時に「Hey Muse、ライト付けて」と続けて言えるように、
      * ロック解除やタップは挟まない)。誤反応の連打は8秒間引く。
      * 通話が始まればリスナーは条件判定で止まる。
+     *
+     * 3.3: 接続できていない (オフライン/接続が遅い) ときは、通話開始を
+     * 待たずに端末内音声認識でローカルコマンド
+     * (ライト/カメラ) を先に聞き取る。接続できているときは従来どおり
+     * すぐ通話を始めるので、通常通話は変わらない。
      */
     private fun onWakeWordDetected() {
         val now = System.currentTimeMillis()
         if (now - lastWakeAtMs < WAKE_THROTTLE_MS) return
         lastWakeAtMs = now
         if (CharmRuntime.inCall || wakeCallJob?.isActive == true) return
+        if (CharmRuntime.localActive) return
         stoppedByUser = false
         CharmRuntime.markUserStopped(this, false)
         // 検出から通話開始まで端末を起こしておく (閉じたまま・ロック中でも
         // 接続待ちでスリープに戻らないように)
         acquireWakeLock()
-        showRoundScreenForWake()
+        // 4.5: L字スタンド表示中はメイン画面が正面なので丸画面は起こさない
+        if (!CharmRuntime.isLStandShowing()) showRoundScreenForWake()
         if (job?.isActive != true) launchSession()
         else kickReconnect("Hey Museを聞いたので")
+        val connected =
+            CharmRuntime.connState == CharmRuntime.ConnState.CONNECTED
+        if (!connected && CharmRuntime.localVoiceEnabled(this)) {
+            startLocalCommandListening()
+        } else {
+            startWakeCall()
+        }
+    }
+
+    /** 接続が安定するまで待ってから通話を始める (従来のHey Muse経路)。 */
+    private fun startWakeCall() {
         wakeCallJob = scope.launch {
             val deadline = System.currentTimeMillis() + WAKE_CONNECT_WAIT_MS
             while (isActive &&
@@ -195,6 +217,127 @@ class LinkForegroundService : Service() {
             }
             // 通話中はリスナーを止め、終わったら再開できるよう判定し直す
             wakeListener.refresh()
+        }
+    }
+
+    /**
+     * オフライン/未接続時のローカル音声コマンド聞き取り (3.3)。
+     * Hey Muse リスナー (AudioRecord) を止めてから端末内音声認識を
+     * 始める。ライト/カメラとして判定できたら端末の中だけで実行し、
+     * 判定できなければ接続を待って通常通話へ回す (言葉は繰り返しに
+     * なるが、オフラインで何も起きないよりはよい)。
+     */
+    private fun startLocalCommandListening() {
+        CharmRuntime.setLocalActive(true)
+        CharmRuntime.setLocalStatus(
+            "ローカル音声: 接続できてないので端末の中で聞いてるよ。" +
+                "「ライト付けて」「カメラ起動」「写真撮って」と言ってね")
+        CharmRuntime.setCall(
+            CharmRuntime.CallPhase.IDLE,
+            "接続できてないので、ローカルで聞いてるよ",
+        )
+        // Hey Muse リスナーを止めてマイクを空ける
+        wakeListener.refresh()
+        Handler(Looper.getMainLooper()).postDelayed({
+            if (!CharmRuntime.localActive || CharmRuntime.inCall) {
+                CharmRuntime.setLocalActive(false)
+                wakeListener.refresh()
+                return@postDelayed
+            }
+            val listener = LocalVoiceListener(
+                context = this,
+                timeoutMs = LOCAL_LISTEN_TIMEOUT_MS,
+                onPartial = { text -> CharmRuntime.setHeardText(text) },
+                onResult = { text, errorCode, onDevice ->
+                    localVoiceListener = null
+                    onLocalCommandResult(text, errorCode, onDevice)
+                },
+            )
+            localVoiceListener = listener
+            listener.start()
+        }, LOCAL_MIC_RELEASE_DELAY_MS)
+    }
+
+    private fun onLocalCommandResult(
+        text: String?,
+        errorCode: Int,
+        onDevice: Boolean,
+    ) {
+        val command = text?.let { LocalCommandParser.parse(it) }
+            ?: LocalCommand.NONE
+        val recognizerKind = if (onDevice) "端末内認識" else "通常認識(オフライン優先)"
+        CharmRuntime.setLocalActive(false)
+        // 3.5: ローカルコマンド完了後は聞き取り中テキストを残さない
+        CharmRuntime.setHeardText("")
+        when (command) {
+            LocalCommand.TORCH_ON, LocalCommand.TORCH_OFF -> {
+                val on = command == LocalCommand.TORCH_ON
+                val result = runCatching { TorchController.setTorch(this, on) }
+                if (result.isSuccess) {
+                    EarconPlayer.playLocalDoneChime()
+                    val message =
+                        if (on) "ローカルでライトを点けたよ"
+                        else "ローカルでライトを消したよ"
+                    CharmRuntime.setLocalStatus("ローカル音声: $message")
+                    CharmRuntime.setNotice(message)
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=${if (on) "ライト点灯" else "ライト消灯"}" +
+                            " / 結果=成功 / 認識=$recognizerKind")
+                } else {
+                    val reason = result.exceptionOrNull()?.message
+                        ?: "ライトを操作できなかったよ"
+                    CharmRuntime.setLocalStatus("ローカル音声: $reason")
+                    CharmRuntime.setNotice(reason)
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=${if (on) "ライト点灯" else "ライト消灯"}" +
+                            " / 結果=失敗 / 認識=$recognizerKind")
+                }
+                // 3.5: ライト操作で完結し通常通話へ進まないため、
+                // Hey Muse 検出時に取った wakeLock を即解放する
+                // (未接続の再接続用 wakeLock は接続側が取り直す)
+                releaseWakeLock()
+                wakeListener.refresh()
+            }
+            LocalCommand.CAMERA_OPEN, LocalCommand.PHOTO_NOW -> {
+                EarconPlayer.playLocalDoneChime()
+                val action =
+                    if (command == LocalCommand.PHOTO_NOW) "photo" else "open"
+                CharmRuntime.setLocalStatus(
+                    if (action == "photo") {
+                        "ローカル音声: カメラを開いて撮るよ (保存は端末の中だけだよ)"
+                    } else {
+                        "ローカル音声: カメラを開くよ。「シャッター」で撮れるよ"
+                    })
+                val forLStand = CharmRuntime.isLStandShowing()
+                CharmRuntime.setLocalDiag(
+                    "コマンド=${if (action == "photo") "写真撮影" else "カメラ起動"}" +
+                        " / 結果=${if (forLStand) "L字画面" else "丸画面"}へ依頼" +
+                        " / 認識=$recognizerKind")
+                CharmRuntime.requestLocalCamera(action)
+                // 4.5: L字表示中は LStandAvatarView が受け取るので
+                // 丸画面 (displayId=2) は起動しない。
+                // 4.7: 丸画面が既に前面のときも起こさない (onPauseが
+                // 一瞬走って開いた直後のカメラを閉じてしまうため)。
+                if (!forLStand && !CharmRuntime.roundResumed) {
+                    showRoundScreenForWake()
+                }
+                // カメラ中はリスナーを止めたまま (丸画面側が閉じたら再開)
+                wakeListener.refresh()
+            }
+            else -> {
+                // ローカルコマンドではなかった。接続できていれば通話へ、
+                // まだなら接続待ちの通話経路へ回す。
+                val reason = if (text.isNullOrBlank()) {
+                    LocalVoiceListener.errorLabel(errorCode)
+                } else {
+                    "ローカルコマンドではなかった"
+                }
+                CharmRuntime.setLocalStatus(
+                    "ローカル音声: $reason。接続できたら通話を始めるね")
+                CharmRuntime.setLocalDiag(
+                    "コマンド=なし / 理由=$reason / 認識=$recognizerKind")
+                startWakeCall()
+            }
         }
     }
 
@@ -364,6 +507,9 @@ class LinkForegroundService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 stoppedByUser = true
+                localVoiceListener?.cancel()
+                localVoiceListener = null
+                CharmRuntime.setLocalActive(false)
                 wakeListener.stop()
                 stopLink()
                 CharmRuntime.setState(
@@ -496,7 +642,17 @@ class LinkForegroundService : Service() {
             val service = GadgetService(
                 store = store,
                 device = CharmRuntime.deviceDescription(store),
-                commands = { CharmCommands.create(this@LinkForegroundService) },
+                commands = {
+                    CharmCommands.create(this@LinkForegroundService) {
+                        // 4.5 call.hangup: 通話中なら音声コマンドで終了
+                        if (CharmRuntime.inCall) {
+                            callController.hangup("voice_command")
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                },
                 onEvent = { event ->
                     if (generation == sessionGeneration) onServiceEvent(event)
                 },
@@ -762,6 +918,9 @@ class LinkForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        localVoiceListener?.cancel()
+        localVoiceListener = null
+        CharmRuntime.setLocalActive(false)
         wakeListener.stop()
         unregisterWakeTriggers()
         watchdogJob?.cancel()
@@ -868,6 +1027,10 @@ class LinkForegroundService : Service() {
         private const val WAKE_CONNECT_WAIT_MS = 20_000L
         // Hey Muse 条件の見直し間隔。
         private const val WAKE_REFRESH_MS = 5_000L
+        // ローカル音声コマンドの聞き取り上限 (3.3)。
+        private const val LOCAL_LISTEN_TIMEOUT_MS = 7_000L
+        // Hey Muse リスナーの AudioRecord 解放を待ってから認識を始める。
+        private const val LOCAL_MIC_RELEASE_DELAY_MS = 500L
         const val EXTRA_REASON = "reason"
 
         fun toggleCall(context: Context) {
@@ -924,6 +1087,7 @@ class LinkForegroundService : Service() {
                     .setAction(ACTION_WAKE_REFRESH)
             )
         }
+
 
         fun stop(context: Context) {
             context.startService(

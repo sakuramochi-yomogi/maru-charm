@@ -17,8 +17,8 @@ android {
         applicationId = "jp.maruclaude.charm"
         minSdk = 33
         targetSdk = 35
-        versionCode = 26
-        versionName = "2.6"
+        versionCode = 50
+        versionName = "5.0"
     }
 
     signingConfigs {

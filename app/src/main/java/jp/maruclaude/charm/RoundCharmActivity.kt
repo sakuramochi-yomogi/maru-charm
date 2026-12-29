@@ -23,6 +23,7 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import java.util.Locale
 import java.io.ByteArrayOutputStream
+import android.content.ContentValues
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -38,6 +39,7 @@ import android.media.MediaMetadataRetriever
 import android.media.AudioManager
 import android.media.MediaPlayer
 import android.os.Bundle
+import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
@@ -48,6 +50,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.content.Context
 import android.graphics.drawable.GradientDrawable
+import android.provider.MediaStore
 import android.view.Surface
 import android.view.TextureView
 import android.view.WindowInsets
@@ -66,6 +69,13 @@ import java.io.File
  * 待機動画(idleClip)があればループ再生、無ければ静止画、それも無ければ案内文。
  */
 class RoundCharmActivity : Activity() {
+    // 2.7: アバター (静止画/待機動画/ライブ映像) をまとめる外側コンテナ。
+    // 加速度センサーの動きはこのコンテナの平行移動/回転だけで付け、
+    // 内側の動画transform (縦横比・倍率) や字幕・ボタンには触らない。
+    private lateinit var avatarContainer: FrameLayout
+    // 3.2: 転んだときだけ頭上・周囲に出す転倒エフェクト (案A)。
+    // 顔のパーツには重ねないので二重目やズレが起きない。
+    private lateinit var fallEffectView: FallEffectView
     private lateinit var stillView: ImageView
     private lateinit var videoView: TextureView
     private lateinit var liveVideoView: TextureView
@@ -170,11 +180,40 @@ class RoundCharmActivity : Activity() {
     private var imageReader: ImageReader? = null
     private var sensorOrientation = 0
     private var recognizer: SpeechRecognizer? = null
+    // 3.3: ローカル保存カメラ (音声で起動/シャッター、Museへ送らない)。
+    // localSaveMode の間、撮影はギャラリー保存になり質問送信はしない。
+    private var localSaveMode = false
+    private var pendingAutoCapture = false
+    private var localShutterListener: LocalVoiceListener? = null
+    private var localShutterDeadlineMs = 0L
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var lastSpokenReply = ""
     private var resumed = false
     private var faceDownRegistered = false
+
+    // --- アバターの動き (2.7 加速度センサー) ---
+    // 傾き (重力成分) でその方向へ走り、強い揺れ (重力を除いた加速度) で
+    // 転ぶ。センサー登録とアニメーションは丸画面表示中だけ (電池配慮)。
+    private var motionRegistered = false
+    private var motionFrameRunning = false
+    private var gravityX = 0f
+    private var gravityY = 9.81f
+    private var gravityZ = 0f
+    private var gravityReady = false
+    // 表示座標系へ直した傾き (診断・判定用)。display rotationで補正する。
+    private var tiltX = 0f
+    private var tiltY = 9.81f
+    private var tiltZ = 0f
+    private var motionPosX = 0f
+    private var motionVelX = 0f
+    private var bouncePhase = 0f
+    private var bounceAmp = 0f
+    private var fallStartedAtMs = 0L
+    private var fallDirection = 1f
+    private var fallCount = 0
+    private var lastMotionFrameAtMs = 0L
+    private var motionDiag = "まだ動いてないよ"
 
     private val runtimeListener: () -> Unit = {
         runOnUiThread { if (::ringView.isInitialized) refresh() }
@@ -223,6 +262,16 @@ class RoundCharmActivity : Activity() {
             recordDiagnostics(root.width, root.height)
         }
 
+        // 2.7: アバター一式の外側コンテナ。動きはここだけに付ける。
+        // カメラ・写真・円マスク・リング・字幕・ボタンは外に置いたまま。
+        avatarContainer = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        root.addView(avatarContainer)
+
         stillView = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             layoutParams = FrameLayout.LayoutParams(
@@ -230,7 +279,7 @@ class RoundCharmActivity : Activity() {
                 FrameLayout.LayoutParams.MATCH_PARENT,
             )
         }
-        root.addView(stillView)
+        avatarContainer.addView(stillView)
 
         videoView = TextureView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -245,7 +294,8 @@ class RoundCharmActivity : Activity() {
                     refresh()
                 }
                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
-                    applyVideoTransform()
+                    // 4.7: サイズ確定のたびに設定倍率を強制的に当て直す
+                    applyVideoTransform(force = true)
                     recordDiagnostics()
                 }
                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
@@ -256,7 +306,7 @@ class RoundCharmActivity : Activity() {
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
         }
-        root.addView(videoView)
+        avatarContainer.addView(videoView)
 
         // Phase 3 動画通話: H.264映像を直接描くTextureView (アバター動画の上)
         liveVideoView = TextureView(this).apply {
@@ -284,7 +334,26 @@ class RoundCharmActivity : Activity() {
                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
             }
         }
-        root.addView(liveVideoView)
+        avatarContainer.addView(liveVideoView)
+
+        // 3.2: 転倒中だけ表示する転倒エフェクト (Gemini監査の案A)。
+        // 2.8〜3.1は >< 表情を顔へ重ねていたが、動く動画の顔に
+        // 静止座標のテキストを重ねる構造そのものが二重目・ズレの
+        // 原因だったため、顔には触らず頭上・周囲へ回る星 (ピヨピヨ)・
+        // 汗マーク・衝撃線をCanvas描画する方式へ変えた。タップは透過。
+        // avatarContainer の中ではなく root 直下。後から足す
+        // カメラ・写真・円マスク・字幕・ボタンより下、アバターより上。
+        fallEffectView = FallEffectView(this).apply {
+            alpha = 0f
+            visibility = View.INVISIBLE
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        root.addView(fallEffectView)
 
         // カメラプレビュー (音量下長押しで開く)。アバター映像の上に置く
         cameraView = TextureView(this).apply {
@@ -613,6 +682,14 @@ class RoundCharmActivity : Activity() {
     }
 
     private fun refresh() {
+        // 3.3: ローカルカメラ依頼 (オフライン音声 / camera.* コマンド) を
+        // 受け取る。表示中だけ処理し、受け取ったら1回で消える。
+        if (resumed) {
+            CharmRuntime.consumeLocalCameraAction(forLStand = false)
+                ?.let { action ->
+                handleLocalCameraAction(action)
+            }
+        }
         ringView.state = CharmRuntime.connState
         ringView.callPhase = CharmRuntime.callPhase
         ringView.hangupSeconds = CharmRuntime.hangupSeconds
@@ -664,6 +741,8 @@ class RoundCharmActivity : Activity() {
                     CharmRuntime.CallPhase.SPEAKING -> "話してるよ"
                     CharmRuntime.CallPhase.IDLE -> ""
                 }
+                cameraMode == CameraMode.PREVIEW && localSaveMode ->
+                    "「シャッター」で撮影 / 音量下でも撮影 / ×で戻る (保存は端末の中だけ)"
                 cameraMode == CameraMode.PREVIEW -> "音量下で撮影 / ×か音量下長押しで戻る"
                 cameraMode == CameraMode.ASKING ->
                     "質問を話してね / タップで送る / ×で戻る"
@@ -672,6 +751,8 @@ class RoundCharmActivity : Activity() {
                 CharmRuntime.photoReply.isNotEmpty() -> "タップで続けて話す / ×で閉じる"
                 CharmRuntime.photoStatus.isNotEmpty() -> CharmRuntime.photoStatus
                 CharmRuntime.noticeText.isNotEmpty() -> "タップでお知らせを消す"
+                CharmRuntime.localActive ->
+                    "ローカルで聞いてるよ…「ライト付けて」「カメラ起動」"
                 CharmRuntime.callStatus.isNotEmpty() -> CharmRuntime.callStatus
                 CharmRuntime.wakeListening ->
                     "Hey Muse 聞き取り中 / タップで話す"
@@ -722,13 +803,17 @@ class RoundCharmActivity : Activity() {
             // 送信直後に消えると「話した言葉が表示されない」になるため、
             // 送信中・返信・失敗の間も聞き取れた言葉を残す (1.5)。
             heardView.text = when {
-                heard.isNotEmpty() -> "あなた: 「$heard」"
+                heard.isNotEmpty() &&
+                    (cameraMode == CameraMode.ASKING || CharmRuntime.localActive ||
+                        localSaveMode) -> "あなた: 「$heard」"
                 cameraMode == CameraMode.ASKING -> "聞いてるよ…話してね"
+                CharmRuntime.localActive -> "ローカルで聞いてるよ…話してね"
                 else -> ""
             }
             heardView.visibility =
                 if (cameraMode == CameraMode.ASKING || CharmRuntime.photoBusy ||
-                    CharmRuntime.photoFailed || CharmRuntime.photoReply.isNotEmpty())
+                    CharmRuntime.photoFailed || CharmRuntime.photoReply.isNotEmpty() ||
+                    CharmRuntime.localActive)
                     View.VISIBLE else View.GONE
             // マイク音量バー (通話中のみ)。声が届くとバーが伸びて色が付く。
             val bars = (CharmRuntime.micLevel * 8).toInt().coerceIn(0, 8)
@@ -745,6 +830,7 @@ class RoundCharmActivity : Activity() {
             }
         }
         updateFaceDownRegistration()
+        updateMotionRegistration()
         showAssets(CharmRuntime.avatarAssets)
         updateBackdrop()
         // 1.9: 通話終了直後はスワイプで直る (再描画で直る) 状態だったため、
@@ -943,8 +1029,12 @@ class RoundCharmActivity : Activity() {
                 if (bitmap != null) {
                     stillView.setImageBitmap(bitmap)
                     stillView.tag = cachedStillKey
-                    stillView.scaleX = 1f
-                    stillView.scaleY = 1f
+                    // 4.6: 静止画だけのときも設定倍率を掛ける。1.0のままだと
+                    // 中央クロップでアップに見えた (4.5実機「引きじゃなくて
+                    // アップになる」)。
+                    val zoom = CharmRuntime.liveZoomFactor(this)
+                    stillView.scaleX = zoom
+                    stillView.scaleY = zoom
                     setVis(stillView, View.VISIBLE)
                     setVis(messageView, View.GONE)
                 } else {
@@ -1057,7 +1147,8 @@ class RoundCharmActivity : Activity() {
                 if (w > 0 && h > 0 && (w != videoWidth || h != videoHeight)) {
                     videoWidth = w; videoHeight = h
                     clipSizeCache[fileKey(file)] = w to h
-                    applyVideoTransform()
+                    // 4.7: 映像サイズが分かった直後に設定倍率を強制適用
+                    applyVideoTransform(force = true)
                     recordDiagnostics()
                 }
             }
@@ -1066,7 +1157,7 @@ class RoundCharmActivity : Activity() {
                     what == MediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START) {
                     // 最初のフレームが出たら下敷きの静止画を引く
                     setVis(stillView, View.GONE)
-                    applyVideoTransform()
+                    applyVideoTransform(force = true)
                 }
                 false
             }
@@ -1081,7 +1172,8 @@ class RoundCharmActivity : Activity() {
                     videoWidth = it.videoWidth; videoHeight = it.videoHeight
                     clipSizeCache[fileKey(file)] = videoWidth to videoHeight
                 }
-                applyVideoTransform()
+                // 4.7: 準備完了直後に設定倍率を強制適用 (アップ化防止)
+                applyVideoTransform(force = true)
                 runCatching { it.start() }
                 playerState = "再生中"
                 lastPlayerPosition = runCatching { it.currentPosition }.getOrDefault(0)
@@ -1108,6 +1200,10 @@ class RoundCharmActivity : Activity() {
                         stillBitmap(still)?.let {
                             stillView.setImageBitmap(it)
                             stillView.tag = cachedStillKey
+                            val zoom = CharmRuntime.liveZoomFactor(
+                                this@RoundCharmActivity)
+                            stillView.scaleX = zoom
+                            stillView.scaleY = zoom
                             setVis(stillView, View.VISIBLE)
                         }
                     } else {
@@ -1245,8 +1341,8 @@ class RoundCharmActivity : Activity() {
         val videoAspect = videoW.toFloat() / videoH
         // 表示後の縦横比 = viewAspect * (scaleX / scaleY) が videoAspect になるよう、
         // 短い辺は画面いっぱい(倍率1)、長い辺だけ拡大して中央クロップする。
-        // ただし0.7はアップになって端が切れたため(実機確認)、全体に
-        // 設定倍率(小0.75/中0.85/大1.0、デフォルト中)を掛けて、
+        // ただし0.7はアップになって端が切れたため(実機)、全体に
+        // 設定倍率(全体0.60/小0.75/中0.85/大1.0、デフォルト中)を掛けて、
         // フィットとクロップの中間に寄せる。余白は黒背景に馴染む。
         val zoom = CharmRuntime.liveZoomFactor(this)
         if (videoAspect > viewAspect) {
@@ -1275,7 +1371,7 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 2.6")
+                appendLine("まるチャーム診断 5.0")
                 appendLine("起動経路: $launchRoute")
                 appendLine("displayId: ${d?.displayId}")
                 appendLine("display rotation: ${d?.rotation}")
@@ -1334,7 +1430,15 @@ class RoundCharmActivity : Activity() {
                     " 声検知: ${CharmRuntime.micActive}")
                 appendLine("通話の二重方式: ${if (CharmRuntime.halfDuplexEnabled(this@RoundCharmActivity)) "半二重" else "全二重"}")
                 appendLine("ライト: ${CharmRuntime.torchStatus}")
+                appendLine("ローカル音声: 設定=" +
+                    "${if (CharmRuntime.localVoiceEnabled(this@RoundCharmActivity)) "ON" else "OFF"}" +
+                    " / 聞き取り中=${CharmRuntime.localActive}" +
+                    " / ローカルカメラ=${CharmRuntime.localCameraSessionActive()}" +
+                    " / ${CharmRuntime.localStatus}" +
+                    " / 直近=${CharmRuntime.localDiag}")
                 appendLine("Hey Muse: ${CharmRuntime.wakeDiag(this@RoundCharmActivity)}")
+                appendLine(CharmRuntime.lStandDiag(this@RoundCharmActivity))
+                appendLine("アバターの動き: $motionDiag")
                 appendLine("お知らせ: ${if (CharmRuntime.noticeText.isNotEmpty()) "表示中" else "なし"}" +
                     " / 音楽連携の通知アクセス: ${CharmCommands.hasMediaAccess(this@RoundCharmActivity)}")
                 appendLine("Android: ${android.os.Build.VERSION.RELEASE} " +
@@ -1392,8 +1496,18 @@ class RoundCharmActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        // 4.7: 音声カメラ依頼側が「丸画面が前面か」を判定できるように
+        CharmRuntime.setRoundResumed(true)
+        // 4.6: 丸画面が前面に出ている間はL字スタンド表示中ではない。
+        // L字のまま閉じたときに残ったフラグをここでも必ず下ろす
+        // (音声カメラの宛先・Hey Muse の丸画面起動のため)。
+        CharmRuntime.setLStandState(false, CharmRuntime.hingeAngleDeg, null)
+        // 4.6: 閉じた直後は表示倍率を強制的に当て直す (アップ化防止)
+        applyVideoTransform(force = true)
+        applyLiveVideoTransform(force = true)
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         updateFaceDownRegistration()
+        updateMotionRegistration()
         hideSystemBars()
         // onPauseで外したライブ映像Surfaceを付け直す
         if (::liveVideoView.isInitialized) {
@@ -1408,6 +1522,14 @@ class RoundCharmActivity : Activity() {
         mainHandler.removeCallbacks(playerWatchdog)
         mainHandler.postDelayed(playerWatchdog, 1000)
         scheduleFullscreenCheck()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        launchRoute = intent.getStringExtra(EXTRA_ROUTE) ?: launchRoute
+        // 4.6: 既に丸画面が前面のときの音声カメラ依頼等をここで受ける
+        if (resumed) refresh()
     }
 
     /**
@@ -1486,25 +1608,175 @@ class RoundCharmActivity : Activity() {
     }
 
     // --- カメラ (Camera2) ---
-    private fun openCameraMode() {
+    /**
+     * カメラプレビューを開く。localSave=true は3.3のローカル保存モード
+     * (音声起動・シャッター、ギャラリー保存、Museへ送らない)。
+     * autoCapture=true はプレビュー準備後に自動で1枚撮る (「写真撮って」)。
+     */
+    private fun openCameraMode(
+        localSave: Boolean = false,
+        autoCapture: Boolean = false,
+    ) {
         if (checkSelfPermission(Manifest.permission.CAMERA) !=
             PackageManager.PERMISSION_GRANTED) {
             CharmRuntime.setPhoto("カメラの許可がいるよ。本体を開いてメイン画面で許可してね")
+            if (localSave) {
+                CharmRuntime.setLocalStatus(
+                    "ローカル音声: カメラの許可がいるよ。メイン画面で許可してね")
+                CharmRuntime.setLocalDiag(
+                    "コマンド=カメラ起動 / 結果=失敗 / 理由=カメラ許可なし")
+                CharmRuntime.setLocalCameraSession(false)
+            }
             refresh()
             return
         }
         CharmRuntime.clearPhoto()
+        localSaveMode = localSave
+        pendingAutoCapture = autoCapture
+        if (localSave) {
+            CharmRuntime.setLocalCameraSession(true)
+            localShutterDeadlineMs = System.currentTimeMillis() + 90_000
+        }
         cameraMode = CameraMode.PREVIEW
         cameraView.visibility = View.VISIBLE
         photoView.visibility = View.GONE
+        if (localSave) {
+            CharmRuntime.setLocalDiag(
+                "コマンド=カメラ起動 / 結果=丸画面でプレビュー表示" +
+                    if (autoCapture) " (自動撮影)" else "")
+        }
         refresh()
         if (cameraView.isAvailable) startCamera()
     }
 
-    private fun closeCameraMode() {
+    /** ローカルカメラ依頼 ("open" / "photo" / "shutter") を処理する (3.3)。 */
+    private fun handleLocalCameraAction(action: String) {
+        if (CharmRuntime.photoBusy) {
+            // 写真送信中は開けない。4.5からは依頼時点でセッションを
+            // 立てないので、ここで下ろす必要もない。
+            CharmRuntime.setLocalStatus(
+                "ローカル音声: 写真を送ってる間はカメラを開けないよ")
+            return
+        }
+        when (action) {
+            "open" -> {
+                if (cameraMode == CameraMode.PREVIEW) {
+                    // 質問用プレビューでもローカル保存モードへ切り替える
+                    localSaveMode = true
+                    CharmRuntime.setLocalCameraSession(true)
+                    localShutterDeadlineMs =
+                        System.currentTimeMillis() + 90_000
+                    startLocalShutterListening()
+                    refresh()
+                } else {
+                    openCameraMode(localSave = true)
+                }
+            }
+            "photo", "shutter" -> {
+                if (cameraMode == CameraMode.PREVIEW) {
+                    // 質問用プレビューでも、音声シャッターはローカル保存にする
+                    localSaveMode = true
+                    CharmRuntime.setLocalCameraSession(true)
+                    capturePhoto()
+                } else {
+                    openCameraMode(localSave = true, autoCapture = true)
+                }
+            }
+        }
+    }
+
+    /**
+     * ローカルプレビュー中、「シャッター」「撮って」を端末内認識で待つ。
+     * 通話中は通話マイクと競合するので始めない (シャッターは
+     * camera.shutter コマンドかタップ/音量下で切る)。
+     */
+    private fun startLocalShutterListening() {
+        if (!localSaveMode || cameraMode != CameraMode.PREVIEW) return
+        if (CharmRuntime.inCall) return
+        if (localShutterListener != null) return
+        if (System.currentTimeMillis() > localShutterDeadlineMs) return
+        val listener = LocalVoiceListener(
+            context = this,
+            timeoutMs = 8_000,
+            onPartial = { text -> CharmRuntime.setHeardText(text) },
+            onResult = { text, errorCode, onDevice ->
+                localShutterListener = null
+                if (!localSaveMode || cameraMode != CameraMode.PREVIEW) {
+                    return@LocalVoiceListener
+                }
+                val command = text?.let {
+                    LocalCommandParser.parse(it, inCameraPreview = true)
+                } ?: LocalCommand.NONE
+                when (command) {
+                    LocalCommand.SHUTTER -> {
+                        CharmRuntime.setLocalDiag(
+                            "コマンド=シャッター / 結果=撮影" +
+                                " / 認識=${if (onDevice) "端末内認識" else "通常認識"}")
+                        capturePhoto()
+                    }
+                    LocalCommand.CLOSE -> {
+                        CharmRuntime.setLocalStatus(
+                            "ローカル音声: カメラを閉じたよ")
+                        closeCameraMode("音声で閉じた")
+                    }
+                    else -> {
+                        // 3.5: 自動リトライは「声が聞こえなかった /
+                        // 聞き取れなかった」だけに絞る。端末内日本語
+                        // データ未導入・権限・ネットワーク系エラーで
+                        // 90秒間ループし続けないよう、それ以外は即止めて
+                        // 手動シャッターへ案内する
+                        val retryable =
+                            errorCode == SpeechRecognizer.ERROR_SPEECH_TIMEOUT ||
+                                errorCode == SpeechRecognizer.ERROR_NO_MATCH
+                        if (errorCode != 0) {
+                            CharmRuntime.setLocalDiag(
+                                "コマンド=シャッター待ち / 理由=" +
+                                    LocalVoiceListener.errorLabel(errorCode) +
+                                    if (retryable) "" else " / 音声待ち受け停止")
+                        }
+                        if (retryable) {
+                            mainHandler.postDelayed({
+                                startLocalShutterListening()
+                            }, 400)
+                        } else {
+                            CharmRuntime.setHeardText("")
+                            CharmRuntime.setNotice(
+                                "音声シャッターを使えないよ。" +
+                                    "音量下か画面タップで撮れるよ")
+                            CharmRuntime.setLocalStatus(
+                                "ローカル音声: 音声シャッターを止めたよ。" +
+                                    "音量下か画面タップで撮れるよ")
+                        }
+                    }
+                }
+            },
+        )
+        localShutterListener = listener
+        listener.start()
+    }
+
+    private fun stopLocalShutterListening() {
+        localShutterListener?.cancel()
+        localShutterListener = null
+    }
+
+    /**
+     * カメラプレビューを閉じる。4.7: 閉じた/エラーになった理由を
+     * 診断 (localDiag) に残す。音声カメラが開かない・すぐ閉じる
+     * 問題の切り分け用 (本文・画像は含めない)。
+     */
+    private fun closeCameraMode(reason: String = "手動/通常終了") {
+        if (cameraMode == CameraMode.PREVIEW) {
+            CharmRuntime.setLocalDiag(
+                "コマンド=カメラ / 結果=閉じた / 理由=$reason")
+        }
         stopRecognizer()
+        stopLocalShutterListening()
         closeCamera()
         cameraMode = CameraMode.OFF
+        localSaveMode = false
+        pendingAutoCapture = false
+        CharmRuntime.setLocalCameraSession(false)
         cameraView.visibility = View.GONE
         photoView.visibility = View.GONE
         CharmRuntime.clearPhoto()
@@ -1515,8 +1787,12 @@ class RoundCharmActivity : Activity() {
     private fun closePhotoUi() {
         stopTts()
         stopRecognizer()
+        stopLocalShutterListening()
         closeCamera()
         cameraMode = CameraMode.OFF
+        localSaveMode = false
+        pendingAutoCapture = false
+        CharmRuntime.setLocalCameraSession(false)
         cameraView.visibility = View.GONE
         photoView.visibility = View.GONE
         CharmRuntime.clearPhoto()
@@ -1547,7 +1823,7 @@ class RoundCharmActivity : Activity() {
             } ?: manager.cameraIdList.firstOrNull()
         }.getOrNull() ?: run {
             CharmRuntime.setPhoto("カメラが見つからなかったよ")
-            closeCameraMode()
+            closeCameraMode("エラー: カメラが見つからない")
             return
         }
         val characteristics = manager.getCameraCharacteristics(cameraId)
@@ -1564,7 +1840,7 @@ class RoundCharmActivity : Activity() {
             ?: previewSizes.firstOrNull()
         if (captureSize == null || previewSize == null) {
             CharmRuntime.setPhoto("カメラのサイズが取れなかったよ")
-            closeCameraMode()
+            closeCameraMode("エラー: カメラのサイズが取れない")
             return
         }
         imageReader = ImageReader.newInstance(
@@ -1600,13 +1876,13 @@ class RoundCharmActivity : Activity() {
                     if (cameraDevice === device) cameraDevice = null
                     runOnUiThread {
                         CharmRuntime.setPhoto("カメラでエラーが出たよ ($error)")
-                        closeCameraMode()
+                        closeCameraMode("エラー: カメラデバイス ($error)")
                     }
                 }
             }, cameraHandler)
         } catch (e: Exception) {
             CharmRuntime.setPhoto("カメラを開けなかったよ (${e.javaClass.simpleName})")
-            closeCameraMode()
+            closeCameraMode("エラー: カメラを開けない (${e.javaClass.simpleName})")
         }
     }
 
@@ -1628,22 +1904,42 @@ class RoundCharmActivity : Activity() {
                                 CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
                         }
                         session.setRepeatingRequest(request.build(), null, cameraHandler)
+                        // 3.3: ローカル保存モードでは「シャッター」待ちを始め、
+                        // 「写真撮って」の場合は少し待って自動で撮る。
+                        runOnUiThread {
+                            if (localSaveMode &&
+                                cameraMode == CameraMode.PREVIEW) {
+                                if (pendingAutoCapture) {
+                                    pendingAutoCapture = false
+                                    mainHandler.postDelayed({
+                                        if (localSaveMode &&
+                                            cameraMode == CameraMode.PREVIEW) {
+                                            capturePhoto()
+                                        }
+                                    }, 900)
+                                } else {
+                                    startLocalShutterListening()
+                                }
+                            }
+                        }
                     } catch (_: Exception) { }
                 }
                 override fun onConfigureFailed(session: CameraCaptureSession) {
                     runOnUiThread {
                         CharmRuntime.setPhoto("カメラプレビューを作れなかったよ")
-                        closeCameraMode()
+                        closeCameraMode("エラー: プレビュー作成失敗")
                     }
                 }
             }, cameraHandler)
         } catch (e: Exception) {
             CharmRuntime.setPhoto("カメラプレビューを作れなかったよ (${e.javaClass.simpleName})")
-            closeCameraMode()
+            closeCameraMode(
+                "エラー: プレビュー作成失敗 (${e.javaClass.simpleName})")
         }
     }
 
     private fun capturePhoto() {
+        stopLocalShutterListening()
         val device = cameraDevice
         val session = cameraSession
         val readerSurface = imageReader?.surface
@@ -1667,7 +1963,11 @@ class RoundCharmActivity : Activity() {
         }
     }
 
-    /** 撮影画像を縮小・回転してメモリに保持し、音声質問を聞く。保存しない。 */
+    /**
+     * 撮影画像を処理する。質問用は縮小・回転してメモリに保持し音声質問を
+     * 聞く (保存しない)。3.3のローカル保存モードではギャラリーへ保存し、
+     * Museへは送らない。
+     */
     private fun onPhotoCaptured(jpeg: ByteArray) {
         val bitmap = BitmapFactory.decodeByteArray(jpeg, 0, jpeg.size)
         if (bitmap == null) {
@@ -1681,6 +1981,10 @@ class RoundCharmActivity : Activity() {
             val matrix = Matrix().apply { postRotate(sensorOrientation.toFloat()) }
             Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
         } else bitmap
+        if (localSaveMode) {
+            savePhotoLocally(rotated)
+            return
+        }
         val maxSide = 1280
         val scale = minOf(1f, maxSide.toFloat() / maxOf(rotated.width, rotated.height))
         val scaled = if (scale < 1f) {
@@ -1716,6 +2020,80 @@ class RoundCharmActivity : Activity() {
             CharmRuntime.setPhoto("質問を話してね")
             refresh()
             startQuestionRecognition()
+        }
+    }
+
+    /**
+     * 写真をギャラリー (Pictures/まるチャーム) へ保存する (3.3)。
+     * MediaStore 経由なので追加の権限は要らない (Android 10+)。
+     * Museへは送らない。保存先と結果を丸画面のお知らせに出す。
+     * カメラスレッドから呼ばれる。
+     */
+    private fun savePhotoLocally(bitmap: Bitmap) {
+        val stamp = java.text.SimpleDateFormat(
+            "yyyyMMdd_HHmmss", java.util.Locale.JAPAN).format(java.util.Date())
+        val fileName = "maru-charm_$stamp.jpg"
+        val relativePath =
+            Environment.DIRECTORY_PICTURES + "/まるチャーム"
+        val result = runCatching {
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                put(MediaStore.Images.Media.RELATIVE_PATH, relativePath)
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(
+                MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("保存先を作れなかった")
+            try {
+                contentResolver.openOutputStream(uri)?.use { out ->
+                    bitmap.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                } ?: error("保存先を開けなかった")
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                contentResolver.update(uri, values, null, null)
+            } catch (e: Exception) {
+                runCatching { contentResolver.delete(uri, null, null) }
+                throw e
+            }
+            fileName
+        }
+        runOnUiThread {
+            closeCamera()
+            cameraMode = CameraMode.OFF
+            localSaveMode = false
+            pendingAutoCapture = false
+            CharmRuntime.setLocalCameraSession(false)
+            cameraView.visibility = View.GONE
+            if (result.isSuccess) {
+                EarconPlayer.playLocalDoneChime()
+                vibrateShort()
+                val message = "写真を保存したよ ($relativePath/$fileName)"
+                CharmRuntime.setLocalStatus("ローカル音声: $message")
+                CharmRuntime.setLocalDiag(
+                    "コマンド=写真保存 / 結果=成功 / 保存先=$relativePath")
+                CharmRuntime.setNotice(message)
+                photoView.setImageBitmap(bitmap)
+                photoView.visibility = View.VISIBLE
+                // 撮れた写真を少し見せてからアバターへ戻す
+                mainHandler.postDelayed({
+                    if (cameraMode == CameraMode.OFF &&
+                        CharmRuntime.photoReply.isEmpty()) {
+                        photoView.visibility = View.GONE
+                        refresh()
+                    }
+                }, 3_500)
+            } else {
+                val reason = "写真を保存できなかったよ " +
+                    "(${result.exceptionOrNull()?.javaClass?.simpleName})"
+                CharmRuntime.setLocalStatus("ローカル音声: $reason")
+                CharmRuntime.setLocalDiag(
+                    "コマンド=写真保存 / 結果=失敗 " +
+                        "(${result.exceptionOrNull()?.javaClass?.simpleName})")
+                CharmRuntime.setNotice(reason)
+                photoView.visibility = View.GONE
+            }
+            refresh()
         }
     }
 
@@ -1818,7 +2196,7 @@ class RoundCharmActivity : Activity() {
 
     private fun sendPhoto(caption: String) {
         if (CharmRuntime.pendingPhoto == null) {
-            closeCameraMode()
+            closeCameraMode("送る写真がない")
             return
         }
         cameraMode = CameraMode.OFF
@@ -1837,6 +2215,259 @@ class RoundCharmActivity : Activity() {
         cameraDevice = null
         runCatching { imageReader?.close() }
         imageReader = null
+    }
+
+    // --- アバターの動き (2.7) ---
+    // 傾けるとその方向へ走るように移動+傾き+上下バウンドし、強く振ると
+    // 転んで起き上がる。静止すれば中央へ戻る。動きは avatarContainer の
+    // 平行移動/回転だけで付け、動画transform・余白色・字幕・ボタンは
+    // 一切変えない。通話中は控えめ (3割)、カメラ/写真中は止めて中央へ。
+    private val motionListener = object : SensorEventListener {
+        override fun onSensorChanged(event: SensorEvent) {
+            val x = event.values.getOrNull(0) ?: return
+            val y = event.values.getOrNull(1) ?: return
+            val z = event.values.getOrNull(2) ?: return
+            if (!gravityReady) {
+                gravityX = x; gravityY = y; gravityZ = z; gravityReady = true
+            }
+            // 重力を除いた揺れ (転ぶ判定用) は更新前の重力で測る
+            val linearX = x - gravityX
+            val linearY = y - gravityY
+            val linearZ = z - gravityZ
+            // 重力成分をゆっくり追う (傾き判定用)
+            val alpha = 0.15f
+            gravityX += alpha * (x - gravityX)
+            gravityY += alpha * (y - gravityY)
+            gravityZ += alpha * (z - gravityZ)
+            val (dispGravityX, dispGravityY) =
+                toDisplayVector(gravityX, gravityY)
+            tiltX = dispGravityX; tiltY = dispGravityY; tiltZ = gravityZ
+            val (dispLinearX, dispLinearY) = toDisplayVector(linearX, linearY)
+            val shake = kotlin.math.sqrt(
+                dispLinearX * dispLinearX + dispLinearY * dispLinearY +
+                    linearZ * linearZ)
+            val threshold = when (CharmRuntime.motionStrength(
+                this@RoundCharmActivity)) { 0 -> 20f; 2 -> 12.5f; else -> 16f }
+            val now = System.currentTimeMillis()
+            val photoUi = cameraMode != CameraMode.OFF ||
+                CharmRuntime.photoBusy || CharmRuntime.photoFailed ||
+                CharmRuntime.photoReply.isNotEmpty()
+            if (shake > threshold && resumed && !CharmRuntime.inCall &&
+                !photoUi && now - fallStartedAtMs > 2600) {
+                fallStartedAtMs = now
+                fallCount++
+                fallDirection = when {
+                    kotlin.math.abs(dispLinearX) > 3f ->
+                        if (dispLinearX > 0) 1f else -1f
+                    motionPosX != 0f -> if (motionPosX > 0) 1f else -1f
+                    else -> 1f
+                }
+                vibrateShort()
+            }
+        }
+        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    /**
+     * センサー値 (端末の自然な向き基準) を丸画面の表示座標系へ直す。
+     * 閉じた状態では表示が回転していることがあるため、display rotation
+     * で補正しないと走る方向が逆になる。
+     */
+    private fun toDisplayVector(x: Float, y: Float): Pair<Float, Float> =
+        when (display?.rotation) {
+            Surface.ROTATION_90 -> Pair(y, -x)
+            Surface.ROTATION_180 -> Pair(-x, -y)
+            Surface.ROTATION_270 -> Pair(-y, x)
+            else -> Pair(x, y)
+        }
+
+    private val motionFrame = object : Runnable {
+        override fun run() {
+            if (!motionFrameRunning) return
+            stepMotion()
+            mainHandler.postDelayed(this, 16)
+        }
+    }
+
+    /** 丸画面表示中かつ設定ONのときだけセンサーとアニメーションを回す。 */
+    private fun updateMotionRegistration() {
+        if (!::avatarContainer.isInitialized) return
+        val shouldRegister = resumed && CharmRuntime.motionEnabled(this)
+        if (shouldRegister && !motionRegistered) {
+            sensorManager = sensorManager
+                ?: getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+            sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                sensorManager?.registerListener(
+                    motionListener, it, SensorManager.SENSOR_DELAY_UI)
+                motionRegistered = true
+            }
+            if (motionRegistered && !motionFrameRunning) {
+                motionFrameRunning = true
+                lastMotionFrameAtMs = System.currentTimeMillis()
+                mainHandler.post(motionFrame)
+            }
+        } else if (!shouldRegister && motionRegistered) {
+            sensorManager?.unregisterListener(motionListener)
+            motionRegistered = false
+            motionFrameRunning = false
+            mainHandler.removeCallbacks(motionFrame)
+            resetMotionTransform()
+        }
+    }
+
+    private fun resetMotionTransform() {
+        motionPosX = 0f; motionVelX = 0f; bounceAmp = 0f
+        fallStartedAtMs = 0L
+        if (::avatarContainer.isInitialized) {
+            avatarContainer.translationX = 0f
+            avatarContainer.translationY = 0f
+            avatarContainer.rotation = 0f
+            avatarContainer.scaleX = 1f
+            avatarContainer.scaleY = 1f
+        }
+        if (::fallEffectView.isInitialized) fallEffectView.clear()
+    }
+
+    private fun stepMotion() {
+        if (!::avatarContainer.isInitialized) return
+        val now = System.currentTimeMillis()
+        val dt = ((now - lastMotionFrameAtMs) / 1000f).coerceIn(0.008f, 0.05f)
+        lastMotionFrameAtMs = now
+        val strength = when (CharmRuntime.motionStrength(this)) {
+            0 -> 0.55f; 2 -> 1.45f; else -> 1f
+        }
+        val photoUi = cameraMode != CameraMode.OFF ||
+            CharmRuntime.photoBusy || CharmRuntime.photoFailed ||
+            CharmRuntime.photoReply.isNotEmpty()
+        val factor = when {
+            photoUi -> 0f
+            CharmRuntime.inCall -> 0.3f
+            else -> 1f
+        }
+        val scale = (avatarContainer.width.takeIf { it > 0 } ?: ROUND_PX)
+            .toFloat() / ROUND_PX
+        // 右へ傾けると表示座標系の重力Xはマイナスになる。下り坂=右へ走る。
+        val tiltRun = -tiltX
+        val beyondDeadzone = if (kotlin.math.abs(tiltRun) < 0.8f) 0f
+            else tiltRun - 0.8f * kotlin.math.sign(tiltRun)
+        val normalized = (beyondDeadzone / 4.5f).coerceIn(-1f, 1f)
+        val targetX = normalized * 52f * strength * factor * scale
+        val prevPosX = motionPosX
+        val lerp = 1f - kotlin.math.exp(-dt * 5.5f)
+        motionPosX += (targetX - motionPosX) * lerp
+        val instantVel = (motionPosX - prevPosX) / dt
+        motionVelX += (instantVel - motionVelX) * 0.25f
+        // 走っている間だけ上下に弾む
+        val speedNorm = (kotlin.math.abs(normalized) * 0.8f +
+            kotlin.math.abs(motionVelX) / 260f).coerceIn(0f, 1f) *
+            if (photoUi) 0f else 1f
+        bounceAmp += (speedNorm - bounceAmp) * (1f - kotlin.math.exp(-dt * 6f))
+        if (bounceAmp > 0.03f) bouncePhase += dt * (6f + 9f * bounceAmp)
+        val bobY = -kotlin.math.abs(kotlin.math.sin(bouncePhase)) *
+            11f * strength * factor * bounceAmp * scale
+        var rotation = (normalized * 13f + motionVelX * 0.015f)
+            .coerceIn(-16f, 16f) * strength * factor
+        var shiftX = 0f
+        var dropY = 0f
+        var squashY = 1f
+        // 転ぶ: 倒れる → 少し寝転がる → 起き上がる (行き過ぎて戻る)
+        val fallT = if (fallStartedAtMs == 0L) 1f
+            else (now - fallStartedAtMs) / 1500f
+        if (fallT < 1f && !photoUi) {
+            when {
+                fallT < 0.32f -> {
+                    val p = fallT / 0.32f
+                    val eased = p * p
+                    rotation = 82f * fallDirection * eased
+                    dropY = 24f * eased * scale
+                    shiftX = 18f * fallDirection * eased * scale
+                    squashY = 1f - 0.08f * eased
+                }
+                fallT < 0.58f -> {
+                    val p = (fallT - 0.32f) / 0.26f
+                    rotation = 82f * fallDirection +
+                        kotlin.math.sin(p * kotlin.math.PI.toFloat() * 2f) *
+                        4f * fallDirection * (1f - p)
+                    dropY = 24f * scale
+                    shiftX = 18f * fallDirection * scale
+                    squashY = 0.94f
+                }
+                else -> {
+                    val p = (fallT - 0.58f) / 0.42f
+                    val c1 = 1.70158f
+                    val c3 = c1 + 1f
+                    val eased = 1f + c3 * (p - 1f) * (p - 1f) * (p - 1f) +
+                        c1 * (p - 1f) * (p - 1f)
+                    rotation = 82f * fallDirection * (1f - eased)
+                    dropY = 24f * (1f - p) * scale
+                    shiftX = 18f * fallDirection * (1f - p) * scale
+                    squashY = 0.94f + 0.06f * p
+                }
+            }
+        }
+        if (avatarContainer.width > 0) {
+            avatarContainer.pivotX = avatarContainer.width / 2f
+            avatarContainer.pivotY = avatarContainer.height * 0.70f
+        }
+        avatarContainer.translationX = motionPosX + shiftX
+        avatarContainer.translationY = bobY + dropY
+        avatarContainer.rotation = rotation
+        avatarContainer.scaleX = 1f
+        avatarContainer.scaleY = squashY
+        // 3.2: 転倒エフェクトは倒れている間だけ。倒れるにつれて現れ、
+        // 起き上がるにつれて消える。設定OFF・写真UI中は出さない。
+        // 頭上・接地の基準点だけをアバターと同じ変換 (回転の中心=
+        // 中央・高さ70%、縦つぶし→回転→平行移動) で写し、星や汗は
+        // その周囲に画面座標で描く。顔の位置は一切使わないので、
+        // 動画で顔が動いてもアバターが変わってもズレない。
+        if (::fallEffectView.isInitialized) {
+            val effectAlpha = if (!CharmRuntime.fallEffectEnabled(this) ||
+                photoUi || fallT >= 1f) 0f
+            else when {
+                fallT < 0.32f -> (fallT / 0.32f).coerceIn(0f, 1f)
+                fallT < 0.58f -> 1f
+                else -> (1f - (fallT - 0.58f) / 0.42f).coerceIn(0f, 1f)
+            }
+            val containerW = (avatarContainer.width.takeIf { it > 0 }
+                ?: ROUND_PX).toFloat()
+            val containerH = (avatarContainer.height.takeIf { it > 0 }
+                ?: ROUND_PX).toFloat()
+            val pivotX = containerW / 2f
+            val pivotY = containerH * 0.70f
+            val rad = Math.toRadians(rotation.toDouble())
+            val cosR = kotlin.math.cos(rad).toFloat()
+            val sinR = kotlin.math.sin(rad).toFloat()
+            fun anchor(normY: Float): Pair<Float, Float> {
+                val dx = 0f
+                val dy = (containerH * normY - pivotY) * squashY
+                return Pair(
+                    pivotX + dx * cosR - dy * sinR +
+                        avatarContainer.translationX,
+                    pivotY + dx * sinR + dy * cosR +
+                        avatarContainer.translationY,
+                )
+            }
+            val head = anchor(0.22f)
+            val contact = anchor(0.86f)
+            fallEffectView.update(
+                effectAlpha = effectAlpha,
+                headX = head.first, headY = head.second,
+                contactX = contact.first, contactY = contact.second,
+                fallT = fallT,
+                direction = fallDirection,
+                elapsedMs = if (fallStartedAtMs == 0L) 0L
+                    else now - fallStartedAtMs,
+            )
+        }
+        motionDiag = "設定=${if (CharmRuntime.motionEnabled(this)) "ON" else "OFF"}" +
+            " 強さ=${CharmRuntime.motionStrengthLabel(this)}" +
+            " 傾き x=${"%.1f".format(tiltX)} y=${"%.1f".format(tiltY)}" +
+            " z=${"%.1f".format(tiltZ)}" +
+            " 移動=${"%.0f".format(motionPosX)}px" +
+            " 回転=${"%.0f".format(rotation)}度" +
+            " 転倒=${fallCount}回" +
+            " 転倒エフェクト=${if (CharmRuntime.fallEffectEnabled(this)) "ON" else "OFF"}" +
+            " 表示回転=${display?.rotation}"
     }
 
     private val faceDownListener = object : SensorEventListener {
@@ -1877,14 +2508,20 @@ class RoundCharmActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        CharmRuntime.setRoundResumed(false)
         mainHandler.removeCallbacks(volumeDownLongPress)
         volumeDownPressed = false
         volumeDownLongHandled = false
         // 画面OFFでは見張りも再生も止めて電池を守る
         mainHandler.removeCallbacks(playerWatchdog)
         updateFaceDownRegistration()
+        // 画面OFFでは動きのセンサーも止めて中央へ戻す (電池配慮)
+        updateMotionRegistration()
         stopRecognizer()
-        if (cameraMode == CameraMode.PREVIEW) closeCameraMode() else closeCamera()
+        stopLocalShutterListening()
+        if (cameraMode == CameraMode.PREVIEW) {
+            closeCameraMode("onPause (画面が裏へ行った)")
+        } else closeCamera()
         if (cameraMode == CameraMode.ASKING) {
             CharmRuntime.setPhoto("タップで送るか、×か音量下長押しで戻ってね")
         }
@@ -1894,12 +2531,21 @@ class RoundCharmActivity : Activity() {
     }
 
     override fun onDestroy() {
+        CharmRuntime.setRoundResumed(false)
+        motionFrameRunning = false
+        mainHandler.removeCallbacks(motionFrame)
+        if (motionRegistered) {
+            sensorManager?.unregisterListener(motionListener)
+            motionRegistered = false
+        }
         mainHandler.removeCallbacks(playerWatchdog)
         mainHandler.removeCallbacks(volumeDownLongPress)
         stopTts()
         runCatching { tts?.shutdown() }
         tts = null; ttsReady = false
         stopRecognizer()
+        stopLocalShutterListening()
+        CharmRuntime.setLocalCameraSession(false)
         closeCamera()
         cameraThread?.quitSafely()
         cameraThread = null
@@ -1931,6 +2577,163 @@ class RoundCharmActivity : Activity() {
                 method.invoke(options, 1)
             }
             return options
+        }
+    }
+
+    /**
+     * 3.2: 転倒エフェクト (Gemini監査の案A)。顔のパーツは上書きせず、
+     * 頭上で回る星 (ピヨピヨ)・汗マーク・接地の衝撃線をCanvasで描く。
+     * 基準点 (頭上・接地) は stepMotion() がアバターの変換で写して
+     * 渡すので転倒の移動・回転に追従し、描画自体は画面座標なので
+     * 動画の顔の動きやアバターの絵柄に左右されない。
+     */
+    private class FallEffectView(context: Context) : View(context) {
+        private var effectAlpha = 0f
+        private var headX = 0f
+        private var headY = 0f
+        private var contactX = 0f
+        private var contactY = 0f
+        private var fallT = 1f
+        private var direction = 1f
+        private var elapsedMs = 0L
+        private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.FILL
+        }
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeCap = Paint.Cap.ROUND
+            strokeJoin = Paint.Join.ROUND
+        }
+
+        fun update(
+            effectAlpha: Float, headX: Float, headY: Float,
+            contactX: Float, contactY: Float, fallT: Float,
+            direction: Float, elapsedMs: Long,
+        ) {
+            val wasVisible = visibility == View.VISIBLE
+            this.effectAlpha = effectAlpha
+            this.headX = headX; this.headY = headY
+            this.contactX = contactX; this.contactY = contactY
+            this.fallT = fallT; this.direction = direction
+            this.elapsedMs = elapsedMs
+            // 3.5: 透明度は描画色側の alpha 乗算だけで付ける。
+            // View.alpha にも掛けると二重掛けで薄くなりすぎるため固定
+            alpha = 1f
+            visibility = if (effectAlpha > 0.02f) View.VISIBLE
+                else View.INVISIBLE
+            if (effectAlpha > 0.02f || wasVisible) invalidate()
+        }
+
+        fun clear() {
+            effectAlpha = 0f
+            alpha = 1f
+            visibility = View.INVISIBLE
+            invalidate()
+        }
+
+        override fun onDraw(canvas: Canvas) {
+            super.onDraw(canvas)
+            if (effectAlpha <= 0.02f || width == 0 || height == 0) return
+            val unit = minOf(width, height).toFloat() / ROUND_PX
+            val t = elapsedMs / 1000f
+            // 倒れ切って頭が画面端へ寄っても、星が円の外へ消えないよう
+            // 描画中心だけ内側へ寄せる (周囲の演出なので多少の寄せは
+            // ズレとして見えない)。
+            val cx = headX.coerceIn(width * 0.24f, width * 0.76f)
+            val cy = headY.coerceIn(height * 0.15f, height * 0.85f)
+            drawImpactLines(canvas, unit)
+            drawSweat(canvas, cx, cy, unit, t)
+            drawStars(canvas, cx, cy, unit, t)
+        }
+
+        /** 頭上を回る星3つ (ピヨピヨ)。 */
+        private fun drawStars(
+            canvas: Canvas, cx: Float, cy: Float, unit: Float, t: Float,
+        ) {
+            val orbitX = 92f * unit
+            val orbitY = 30f * unit
+            for (i in 0 until 3) {
+                val angle = t * 4.4f * direction + i * 2.094f
+                val x = cx + kotlin.math.cos(angle) * orbitX
+                val y = cy + kotlin.math.sin(angle) * orbitY -
+                    14f * unit
+                val r = (16f + 3f * kotlin.math.sin(angle * 2f)) * unit
+                val path = Path()
+                for (k in 0 until 10) {
+                    val a = -kotlin.math.PI.toFloat() / 2f +
+                        k * kotlin.math.PI.toFloat() / 5f + t * 2.2f
+                    val rr = if (k % 2 == 0) r else r * 0.45f
+                    val px = x + kotlin.math.cos(a) * rr
+                    val py = y + kotlin.math.sin(a) * rr
+                    if (k == 0) path.moveTo(px, py) else path.lineTo(px, py)
+                }
+                path.close()
+                fillPaint.color = Color.argb(
+                    (235 * effectAlpha).toInt(), 255, 213, 79)
+                canvas.drawPath(path, fillPaint)
+                strokePaint.color = Color.argb(
+                    (220 * effectAlpha).toInt(), 109, 76, 0)
+                strokePaint.strokeWidth = 3f * unit
+                canvas.drawPath(path, strokePaint)
+            }
+        }
+
+        /** 頭の両脇で弾ける汗マーク。 */
+        private fun drawSweat(
+            canvas: Canvas, cx: Float, cy: Float, unit: Float, t: Float,
+        ) {
+            for (side in intArrayOf(-1, 1)) {
+                val fly = (kotlin.math.sin(t * 7f + side) * 0.5f + 0.5f)
+                val x = cx + side * (108f + 20f * fly) * unit
+                val y = cy + (26f - 12f * fly) * unit
+                val r = 13f * unit
+                val path = Path().apply {
+                    moveTo(0f, -r * 1.5f)
+                    cubicTo(r * 0.9f, -r * 0.4f, r, r * 0.3f, r, r * 0.6f)
+                    arcTo(RectF(-r, -r * 0.4f, r, r * 1.6f),
+                        0f, 180f, false)
+                    cubicTo(-r, r * 0.3f, -r * 0.9f, -r * 0.4f,
+                        0f, -r * 1.5f)
+                    close()
+                }
+                canvas.save()
+                canvas.translate(x, y)
+                canvas.rotate(side * 24f)
+                fillPaint.color = Color.argb(
+                    (225 * effectAlpha).toInt(), 129, 212, 250)
+                canvas.drawPath(path, fillPaint)
+                strokePaint.color = Color.argb(
+                    (210 * effectAlpha).toInt(), 2, 119, 189)
+                strokePaint.strokeWidth = 3f * unit
+                canvas.drawPath(path, strokePaint)
+                canvas.restore()
+            }
+        }
+
+        /** 倒れた場所から広がる衝撃線。着地 (fallT≈0.36) で最も強い。 */
+        private fun drawImpactLines(canvas: Canvas, unit: Float) {
+            val d = (fallT - 0.36f) / 0.17f
+            val intensity = kotlin.math.exp(-d * d)
+            if (intensity < 0.05f) return
+            val cx = contactX.coerceIn(width * 0.18f, width * 0.82f)
+            val cy = contactY.coerceIn(height * 0.18f, height * 0.88f)
+            for (i in -3..3) {
+                val angle = Math.toRadians((-90 + i * 26).toDouble())
+                val inner = 36f * unit
+                val outer = (36f + 52f * intensity) * unit
+                val x1 = cx + kotlin.math.cos(angle).toFloat() * inner
+                val y1 = cy + kotlin.math.sin(angle).toFloat() * inner
+                val x2 = cx + kotlin.math.cos(angle).toFloat() * outer
+                val y2 = cy + kotlin.math.sin(angle).toFloat() * outer
+                strokePaint.color = Color.argb(
+                    (200 * effectAlpha * intensity).toInt(), 255, 255, 255)
+                strokePaint.strokeWidth = 10f * unit
+                canvas.drawLine(x1, y1, x2, y2, strokePaint)
+                strokePaint.color = Color.argb(
+                    (230 * effectAlpha * intensity).toInt(), 62, 48, 40)
+                strokePaint.strokeWidth = 4.5f * unit
+                canvas.drawLine(x1, y1, x2, y2, strokePaint)
+            }
         }
     }
 

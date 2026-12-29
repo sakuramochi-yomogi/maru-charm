@@ -187,6 +187,17 @@ class CallController(
                     if (users.isNotEmpty()) {
                         userCount += users.size
                         CharmRuntime.setUserTranscript(users.last().takeLast(120))
+                        // 4.5: 音声で会話終了。通話中はマイクを通話が
+                        // 使っているため端末内認識は並行できない。代わりに
+                        // 字幕購読で届く自分の発話から終了の言葉を拾う。
+                        // Muse側の call.hangup コマンドとも二重に効くが、
+                        // hangup は冪等なので問題ない。
+                        if (CharmRuntime.inCall &&
+                            users.any { isHangupPhrase(it) }) {
+                            CharmRuntime.setLocalDiag(
+                                "コマンド=会話終了 / 結果=通話終了 / 認識=字幕購読")
+                            hangup("voice_hangup")
+                        }
                     }
                     val reply = liveReplies.feed(event)
                     if (reply != null && reply.text.isNotBlank()) {
@@ -213,6 +224,31 @@ class CallController(
         }
     }
 
+
+    /**
+     * 自分の発話が通話終了の合図か (4.5)。誤爆を避けるため、
+     * 短い発話の末尾が終了フレーズのときだけ true にする
+     * (「会話終了って言ったらどうなる？」のような言及では切らない)。
+     * 本文は診断・ログに出さない。
+     */
+    private fun isHangupPhrase(text: String): Boolean {
+        val t = text.lowercase()
+            .replace(Regex("[\\s　、。,.!?！？「」『』・ー〜~]"), "")
+        if (t.isEmpty() || t.length > 24) return false
+        val phrases = listOf(
+            "会話を終了して", "通話を終了して",
+            "会話を終わりにして", "通話を終わりにして",
+            "会話終了して", "通話終了して",
+            "会話を終了", "通話を終了",
+            "会話終了", "通話終了",
+            "会話終わり", "通話終わり",
+            "会話おしまい", "おしまいにしよう", "おしまいにして",
+            "電話を切って", "電話切って",
+            "通話を切って", "通話切って", "会話を切って",
+            "おしまい",
+        )
+        return phrases.any { t == it || t.endsWith(it) }
+    }
 
     fun hangup(reason: String = "user_hangup") {
         val current = call

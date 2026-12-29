@@ -54,9 +54,22 @@ object EarconPlayer {
         )
     }
 
+    // 3.3: ローカル音声コマンドが効いたときの音 (通話のチャイムと区別する
+    // 高めの2音)。オフラインで処理したことが耳でも分かるようにする。
+    private val localDoneChimePcm: ByteArray by lazy {
+        synthesize(
+            totalDurationMs = 220,
+            tones = listOf(
+                ToneSpec(880.0, 100, 0, 0.5, 9.0),
+                ToneSpec(1318.5, 140, 70, 0.55, 8.0),
+            ),
+        )
+    }
+
     fun playWakeChime() = playPcmAsync(wakeChimePcm)
     fun playReadyChime() = playPcmAsync(readyChimePcm)
     fun playEndChime() = playPcmAsync(endChimePcm)
+    fun playLocalDoneChime() = playPcmAsync(localDoneChimePcm)
 
     private fun synthesize(totalDurationMs: Int, tones: List<ToneSpec>): ByteArray {
         val totalSamples = (SAMPLE_RATE * totalDurationMs) / 1000

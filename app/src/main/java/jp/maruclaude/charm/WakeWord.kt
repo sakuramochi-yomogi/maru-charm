@@ -10,6 +10,9 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import android.media.audiofx.AcousticEchoCanceler
+import android.media.audiofx.AutomaticGainControl
+import android.media.audiofx.NoiseSuppressor
 import android.os.BatteryManager
 import android.os.Handler
 import android.os.Looper
@@ -31,9 +34,19 @@ import kotlinx.coroutines.launch
  * libmaru_wake.so を JNI で呼ぶ。検出はすべて端末内で行い、検出前の
  * 音声は保存も送信もしない (AudioRecord のバッファをそのまま捨てる)。
  *
- * 感度は公式モデルの3段階: 0=低 (cutoff 0.26) / 1=標準 (0.22) /
- * 2=高 (0.13)。公式評価 (合成音声) では標準で検出率約74%、
- * 誤検出は約0.4回/時。実声での評価は未測定と公式に明記されている。
+ * 4.8: 実機でスコアピーク0.05と境目に届かなかったため、入力へ
+ * 自動増幅をかけてから流す。
+ * 4.9: 入力ピーク表示が1秒リセットで環境音 (127) を出していたのを
+ * 直近10秒・最大に修正。音源は音声認識用 (端末の音量調整が効く) を
+ * 優先し、端末側AGCは切らずに活かす。増幅上限も20倍へ。
+ * 感度は3段階: 0=低 (cutoff 0.26) / 1=標準 (0.22) / 2=高。
+ * 検出は「直近5回 (30msごと) のスコア平均が境目を超えたら」で、
+ * ピーク単体では起動しない。5.0実機 (MIC最大11617・ピーク0.13) で
+ * 平均が公式の高0.13に届かなかったため、高だけ主境目を0.10にし、
+ * 平均0.08超えが続いた場合も拾う持続条件を足した (JNI側で判定。
+ * 低・標準は公式どおり)。下げすぎによる誤検出を避けるため、
+ * 一瞬の山だけでは起動しない。
+ * 公式評価 (合成音声) では標準で検出率約74%、誤検出は約0.4回/時。
  */
 object WakeWordEngine {
     @Volatile private var loaded = false
@@ -61,6 +74,7 @@ object WakeWordEngine {
     external fun nativeOk(handle: Long): Boolean
     external fun nativeLastScore(handle: Long): Float
     external fun nativePeakScore(handle: Long): Float
+    external fun nativeMeanScore(handle: Long): Float
 }
 
 /**
@@ -79,6 +93,7 @@ class WakeWordListener(
 ) {
     private var job: Job? = null
     @Volatile private var sensitivityInUse: Int = -1
+    @Volatile private var micSourceInUse: Int = -1
     // 開き直しの世代。古いループの後始末が新しい聞き取り状態を
     // 上書きしないようにする。
     @Volatile private var generation: Long = 0
@@ -87,8 +102,10 @@ class WakeWordListener(
     @Synchronized
     fun refresh() {
         val sensitivity = CharmRuntime.wakeSensitivity(context)
+        val micSource = CharmRuntime.wakeMicSource(context)
         val shouldRun = shouldListen()
-        if (shouldRun && job?.isActive == true && sensitivity == sensitivityInUse) {
+        if (shouldRun && job?.isActive == true && sensitivity == sensitivityInUse &&
+            micSource == micSourceInUse) {
             return
         }
         stopInternal()
@@ -97,6 +114,7 @@ class WakeWordListener(
             return
         }
         sensitivityInUse = sensitivity
+        micSourceInUse = micSource
         val gen = ++generation
         job = scope.launch(Dispatchers.IO) { listenLoop(sensitivity, gen) }
     }
@@ -130,6 +148,7 @@ class WakeWordListener(
         job?.cancel()
         job = null
         sensitivityInUse = -1
+        micSourceInUse = -1
     }
 
     private fun shouldListen(): Boolean {
@@ -137,8 +156,12 @@ class WakeWordListener(
         if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED
         ) return false
-        // 通話中・写真質問中はマイクを競合させない
+        // 通話中・写真質問中はマイクを競合させない。
+        // 3.3: ローカル音声コマンドの聞き取り中・ローカルカメラ中も止める。
         if (CharmRuntime.inCall || CharmRuntime.photoBusy) return false
+        if (CharmRuntime.localActive || CharmRuntime.localCameraSessionActive()) {
+            return false
+        }
         if (CharmRuntime.wakeChargingOnly(context) && !isCharging()) return false
         return true
     }
@@ -150,6 +173,9 @@ class WakeWordListener(
             "Hey Muse: マイクの許可がいるよ。メイン画面で許可してね"
         CharmRuntime.inCall -> "Hey Muse: 通話中は止めてるよ"
         CharmRuntime.photoBusy -> "Hey Muse: 写真質問中は止めてるよ"
+        CharmRuntime.localActive -> "Hey Muse: ローカル音声コマンドを聞いてるよ"
+        CharmRuntime.localCameraSessionActive() ->
+            "Hey Muse: ローカルカメラ中は止めてるよ"
         CharmRuntime.wakeChargingOnly(context) && !isCharging() ->
             "Hey Muse: 充電中だけ聞き取る設定だよ (いまは充電してないよ)"
         else -> "Hey Muse: 止まってるよ"
@@ -188,6 +214,7 @@ class WakeWordListener(
         }.getOrNull()
         var record: AudioRecord? = null
         var recordingCallback: AudioManager.AudioRecordingCallback? = null
+        var audioEffects: List<android.media.audiofx.AudioEffect> = emptyList()
         try {
             runCatching { wakeLock?.acquire() }
             if (gen == generation) {
@@ -232,6 +259,16 @@ class WakeWordListener(
                         " (状態=${record.recordingState})")
                 return
             }
+            // 4.9: エコー除去/ノイズ抑制は声を削る疑いがあるので切るが、
+            // 自動音量 (AGC) は小さい入力を持ち上げる味方なので有効化する
+            // (4.8で切ったのが逆効果だった可能性がある)。
+            val agc = runCatching { AutomaticGainControl.create(sessionId) }.getOrNull()
+            audioEffects = listOfNotNull(
+                runCatching { AcousticEchoCanceler.create(sessionId) }.getOrNull(),
+                runCatching { NoiseSuppressor.create(sessionId) }.getOrNull(),
+                agc,
+            )
+            audioEffects.forEach { runCatching { it.enabled = it === agc } }
             if (gen == generation) CharmRuntime.setWakeListening(true)
             CharmRuntime.setWakeStatus(
                 "Hey Muse: 聞き取り中だよ「Hey Muse」と言ってね" +
@@ -245,6 +282,14 @@ class WakeWordListener(
             var readErrors = 0
             var lastReadError = 0
             var lastNonZeroAtMs = SystemClock.elapsedRealtime()
+            // 4.8 自動増幅 (AGC): 声のピークが目標付近になるよう
+            // 1〜10倍で持ち上げる。無音時は倍率を保ち、ノイズだけを
+            // 際限なく持ち上げない。急な大声はソフトクリップで歪みを抑える。
+            var gain = 1.5f
+            var envelope = 0f
+            var inputPeakRecent = 0
+            var inputPeakRecentAtMs = 0L
+            var inputPeakMax = 0
             val startedAtMs = lastNonZeroAtMs
             while (scope.isActive && job?.isActive == true) {
                 // 条件が崩れたら (通話開始・充電終了など) すぐ止める
@@ -286,14 +331,52 @@ class WakeWordListener(
                 } else {
                     lastNonZeroAtMs = SystemClock.elapsedRealtime()
                 }
+                // 4.9: ピークは直近10秒と最大を保持する (1秒リセットだと
+                // 診断コピー時点の環境音しか出ず、声の大きさが分からない)
+                val nowMs = SystemClock.elapsedRealtime()
+                if (peak >= inputPeakRecent || nowMs - inputPeakRecentAtMs > 10_000) {
+                    inputPeakRecent = peak; inputPeakRecentAtMs = nowMs
+                }
+                if (peak > inputPeakMax) inputPeakMax = peak
+                // 声らしい大きさのときだけ包絡と倍率を更新する
+                if (peak > NOISE_FLOOR_PEAK) {
+                    envelope = maxOf(peak.toFloat(), envelope * 0.92f)
+                    val target = (TARGET_PEAK / envelope).coerceIn(1f, MAX_GAIN)
+                    // 5.0: 入力が大きいときは増幅をすぐ下げる。4.9は
+                    // 下げるのが遅く (0.05)、MIC最大11617でも20倍のまま
+                    // ソフトクリップで歪み、スコアが伸びなかった疑い。
+                    gain += (target - gain) * if (target > gain) 0.35f else 0.6f
+                    // この塊自体が大きい場合も、歪む前に倍率へ上限をかける
+                    val instantCap = (TARGET_PEAK * 1.25f / peak).coerceAtLeast(1f)
+                    if (gain > instantCap) gain = instantCap
+                } else {
+                    envelope *= 0.98f
+                }
+                if (gain > 1.01f) {
+                    for (i in 0 until read) {
+                        val amplified = buffer[i] * gain
+                        buffer[i] = when {
+                            amplified > SOFT_CLIP -> (SOFT_CLIP +
+                                (amplified - SOFT_CLIP) * 0.25f)
+                                .coerceAtMost(32767f).toInt().toShort()
+                            amplified < -SOFT_CLIP -> (-SOFT_CLIP +
+                                (amplified + SOFT_CLIP) * 0.25f)
+                                .coerceAtLeast(-32768f).toInt().toShort()
+                            else -> amplified.toInt().toShort()
+                        }
+                    }
+                }
                 val event = WakeWordEngine.nativeFeed(handle, buffer, read)
                 // スコアと読み取り統計は診断用に間引いて反映する
                 val now = System.currentTimeMillis()
                 if (now - lastScoreShownAt > 1_000) {
                     lastScoreShownAt = now
+                    CharmRuntime.setWakeInputDiag(
+                        inputPeakRecent, gain, inputPeakMax, audioSourceName)
                     CharmRuntime.setWakeScores(
                         WakeWordEngine.nativeLastScore(handle),
                         WakeWordEngine.nativePeakScore(handle),
+                        WakeWordEngine.nativeMeanScore(handle),
                     )
                     val elapsedSec =
                         (SystemClock.elapsedRealtime() - startedAtMs) / 1000
@@ -301,12 +384,18 @@ class WakeWordListener(
                         (SystemClock.elapsedRealtime() - lastNonZeroAtMs) / 1000
                     CharmRuntime.setWakeAudioDiag(
                         "音源=$audioSourceName / 読み取り=${totalFrames}フレーム" +
-                            " (無音=${zeroFrames}) / 直近ピーク=$peak" +
+                            " (無音=${zeroFrames}) / 直近ピーク=$peak / 増幅=${"%.1f".format(gain)}倍" +
                             " / 無音継続=${silentSec}秒 / 経過=${elapsedSec}秒" +
                             " / 読み取りエラー=${readErrors}回" +
                             if (lastReadError != 0) " (直近=$lastReadError)" else "")
                 }
-                if (event == EVENT_WAKE) {
+                if (event == EVENT_WAKE && inputPeakRecent < MIN_WAKE_PEAK) {
+                    // 5.0 誤検出対策: 増幅で持ち上げただけの小さい音
+                    // (直近10秒ピークが小さい) では起動しない。
+                    CharmRuntime.noteWakeEvent(
+                        "音量が小さいので見送った (ピーク=$inputPeakRecent)")
+                    WakeWordEngine.nativeReset(handle)
+                } else if (event == EVENT_WAKE) {
                     CharmRuntime.noteWakeDetected()
                     CharmRuntime.noteWakeEvent("Hey Museを検出した")
                     onWake()
@@ -330,6 +419,7 @@ class WakeWordListener(
                 }
             }
             if (gen == generation) CharmRuntime.setWakeMicSilenced(null)
+            audioEffects.forEach { runCatching { it.release() } }
             runCatching { record?.stop() }
             runCatching { record?.release() }
             WakeWordEngine.nativeDestroy(handle)
@@ -346,18 +436,23 @@ class WakeWordListener(
     @Volatile private var audioSourceName: String = "未定"
 
     /**
-     * AudioRecord を開く。音源は素のマイク (MIC) を優先する。
-     * VOICE_RECOGNITION は端末によって画面OFF時に処理・無音化の対象に
-     * なる場合があり、公式モデルも素のマイク入力で学習されているため。
-     * 開けなければ VOICE_RECOGNITION へ落とす。
+     * AudioRecord を開く。5.0: 実機でMICの方が入力が大きかった
+     * (最大11617 対 VOICE_RECOGNITION 1163) ため、自動はMIC優先に
+     * 戻した。設定で固定にも切り替えられる。
+     * 形式は検出器の期待どおり 16kHz / モノラル / PCM16。
      */
     private fun openRecord(): AudioRecord? {
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        for ((source, name) in listOf(
-            MediaRecorder.AudioSource.MIC to "MIC",
-            MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
-        )) {
+        val sources = when (CharmRuntime.wakeMicSource(context)) {
+            2 -> listOf(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
+                MediaRecorder.AudioSource.MIC to "MIC")
+            else -> listOf(
+                MediaRecorder.AudioSource.MIC to "MIC",
+                MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION")
+        }
+        for ((source, name) in sources) {
             val candidate = runCatching {
                 AudioRecord(
                     source,
@@ -386,5 +481,12 @@ class WakeWordListener(
         private const val RESTART_DELAY_MS = 600L
         // 読み取りエラーが続いたら開き直すしきい値
         private const val MAX_READ_ERRORS = 20
+        // 4.8 自動増幅: 声ピークの目標・最大倍率・ノイズ床・ソフトクリップ
+        private const val TARGET_PEAK = 16000f
+        private const val MAX_GAIN = 20f
+        private const val NOISE_FLOOR_PEAK = 120
+        private const val SOFT_CLIP = 24000f
+        // 5.0: これ未満の入力ピーク (直近10秒) では検出しても起動しない
+        private const val MIN_WAKE_PEAK = 400
     }
 }
