@@ -19,6 +19,11 @@ android {
         targetSdk = 35
         versionCode = 55
         versionName = "5.5"
+
+        // 5.2: Vosk のネイティブライブラリは arm 系だけ入れる
+        ndk {
+            abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
     }
 
     signingConfigs {
@@ -40,10 +45,6 @@ android {
         }
     }
 
-    // 5.2: Vosk のネイティブライブラリは arm 系だけ入れる
-    ndk {
-        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
-    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

@@ -35,7 +35,7 @@ jobs:
           fi
 
       - name: Fetch Vosk Japanese model
-        run: ./fetch-vosk-model.sh
+        run: bash fetch-vosk-model.sh
 
       - name: Build Debug APK
         env:

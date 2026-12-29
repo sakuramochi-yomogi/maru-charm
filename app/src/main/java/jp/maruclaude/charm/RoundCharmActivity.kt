@@ -1432,7 +1432,7 @@ class RoundCharmActivity : Activity() {
         val videoAspect = videoW.toFloat() / videoH
         // 表示後の縦横比 = viewAspect * (scaleX / scaleY) が videoAspect になるよう、
         // 短い辺は画面いっぱい(倍率1)、長い辺だけ拡大して中央クロップする。
-        // ただし0.7はアップになって端が切れたため(よもぎ実機)、全体に
+        // ただし0.7はアップになって端が切れたため(実機)、全体に
         // 設定倍率(全体0.60/小0.75/中0.85/大1.0、デフォルト中)を掛けて、
         // フィットとクロップの中間に寄せる。余白は黒背景に馴染む。
         val zoom = CharmRuntime.liveZoomFactor(this)
