@@ -24,6 +24,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.StorageService
 
 /**
  * Hey Muse ウェイクワード検出 (2.4 試作、2.5で読み込み修正、
@@ -47,6 +51,14 @@ import kotlinx.coroutines.launch
  * 低・標準は公式どおり)。下げすぎによる誤検出を避けるため、
  * 一瞬の山だけでは起動しない。
  * 公式評価 (合成音声) では標準で検出率約74%、誤検出は約0.4回/時。
+ *
+ * 5.2: 日本語方式 (Vosk) を追加し、デフォルトにした。公式モデルは
+ * 英語発音向けで、日本語の声だとスコアが境目に届きにくかったため。
+ * Vosk (Apache-2.0) + 日本語小型モデルを単語限定 (Grammar) で回し、
+ * 「ねえミューズ」等の呼びかけだけを拾う。静かな間は音量ピークだけ
+ * 見て Vosk へ流さない無音ゲートで電池消費を抑える。検出後の動作
+ * (丸画面起動・L字中は起こさない・オフライン時はローカル音声・
+ * 不応期) は公式方式と共通 (LinkForegroundService.onWakeWordDetected)。
  */
 object WakeWordEngine {
     @Volatile private var loaded = false
@@ -94,18 +106,65 @@ class WakeWordListener(
     private var job: Job? = null
     @Volatile private var sensitivityInUse: Int = -1
     @Volatile private var micSourceInUse: Int = -1
+    @Volatile private var methodInUse: Int = -1
+    // 5.4: オフライン時のローカル音声コマンド聞き取り。
+    // 端末内 SpeechRecognizer は実機で「声が聞こえなかった」になったため、
+    // 呼びかけ検出で実績のある Vosk + AudioRecord の経路で
+    // コマンド語だけを単語限定で聞く。結果は (聞き取れた言葉 or null,
+    // Vosk経路が使えたか)。使えなかった場合は呼び出し側が従来の
+    // SpeechRecognizer へ落とす。
+    @Volatile private var commandCallback: ((String?, Boolean) -> Unit)? = null
+    // 5.5: シャッター待ちでは合図音を鳴らさない (繰り返し聞くため)
+    @Volatile private var commandQuiet: Boolean = false
     // 開き直しの世代。古いループの後始末が新しい聞き取り状態を
     // 上書きしないようにする。
     @Volatile private var generation: Long = 0
 
+    /**
+     * 5.4: ローカル音声コマンドを1回だけ聞き取る (Vosk、単語限定)。
+     * 呼びかけ検出直後に呼ぶ想定で、聞き取り開始の合図に短い音を出す
+     * (いつ話せばいいか分かるように)。充電中のみ等のウェイク条件は
+     * 関係なく、呼び出し側が要否を決める。
+     */
+    @Synchronized
+    fun startLocalCommandListening(
+        quiet: Boolean = false,
+        callback: (String?, Boolean) -> Unit,
+    ) {
+        commandCallback = callback
+        commandQuiet = quiet
+        methodInUse = -1
+        refresh()
+    }
+
+    /** 5.4: ローカル音声コマンド聞き取りを取り消す (結果は返さない)。 */
+    @Synchronized
+    fun cancelLocalCommandListening() {
+        if (commandCallback == null) return
+        commandCallback = null
+        stopInternal()
+        refresh()
+    }
+
     /** 設定や状態が変わったときに呼ぶ。条件を満たせば聞き取りを始める。 */
     @Synchronized
     fun refresh() {
+        // 5.4: コマンド聞き取り中はウェイク条件 (localActive等) で
+        // 止めない。定期refreshでも開き直さない。
+        if (commandCallback != null) {
+            if (job?.isActive == true && methodInUse == METHOD_COMMAND) return
+            stopInternal()
+            methodInUse = METHOD_COMMAND
+            val gen = ++generation
+            job = scope.launch(Dispatchers.IO) { listenLoopVoskCommand(gen) }
+            return
+        }
         val sensitivity = CharmRuntime.wakeSensitivity(context)
         val micSource = CharmRuntime.wakeMicSource(context)
+        val method = CharmRuntime.wakeMethod(context)
         val shouldRun = shouldListen()
         if (shouldRun && job?.isActive == true && sensitivity == sensitivityInUse &&
-            micSource == micSourceInUse) {
+            micSource == micSourceInUse && method == methodInUse) {
             return
         }
         stopInternal()
@@ -115,12 +174,17 @@ class WakeWordListener(
         }
         sensitivityInUse = sensitivity
         micSourceInUse = micSource
+        methodInUse = method
         val gen = ++generation
-        job = scope.launch(Dispatchers.IO) { listenLoop(sensitivity, gen) }
+        job = scope.launch(Dispatchers.IO) {
+            if (method == 0) listenLoopVosk(gen)
+            else listenLoop(sensitivity, gen)
+        }
     }
 
     @Synchronized
     fun stop() {
+        commandCallback = null
         stopInternal()
         CharmRuntime.setWakeStatus(describeStopped())
     }
@@ -134,6 +198,8 @@ class WakeWordListener(
      */
     @Synchronized
     fun restart(reason: String) {
+        // 5.4: コマンド聞き取り中は画面ON/OFFで開き直さない
+        if (commandCallback != null) return
         if (!CharmRuntime.wakeEnabled(context)) return
         CharmRuntime.noteWakeEvent("聞き取りを開き直す ($reason)")
         stopInternal()
@@ -149,6 +215,7 @@ class WakeWordListener(
         job = null
         sensitivityInUse = -1
         micSourceInUse = -1
+        methodInUse = -1
     }
 
     private fun shouldListen(): Boolean {
@@ -166,19 +233,23 @@ class WakeWordListener(
         return true
     }
 
-    private fun describeStopped(): String = when {
-        !CharmRuntime.wakeEnabled(context) -> "Hey Muse: OFFだよ"
+    private fun describeStopped(): String {
+        val head = if (CharmRuntime.wakeMethod(context) == 0)
+            "日本語ウェイク" else "Hey Muse"
+        return when {
+        !CharmRuntime.wakeEnabled(context) -> "$head: OFFだよ"
         context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
             PackageManager.PERMISSION_GRANTED ->
-            "Hey Muse: マイクの許可がいるよ。メイン画面で許可してね"
-        CharmRuntime.inCall -> "Hey Muse: 通話中は止めてるよ"
-        CharmRuntime.photoBusy -> "Hey Muse: 写真質問中は止めてるよ"
-        CharmRuntime.localActive -> "Hey Muse: ローカル音声コマンドを聞いてるよ"
+            "$head: マイクの許可がいるよ。メイン画面で許可してね"
+        CharmRuntime.inCall -> "$head: 通話中は止めてるよ"
+        CharmRuntime.photoBusy -> "$head: 写真質問中は止めてるよ"
+        CharmRuntime.localActive -> "$head: ローカル音声コマンドを聞いてるよ"
         CharmRuntime.localCameraSessionActive() ->
-            "Hey Muse: ローカルカメラ中は止めてるよ"
+            "$head: ローカルカメラ中は止めてるよ"
         CharmRuntime.wakeChargingOnly(context) && !isCharging() ->
-            "Hey Muse: 充電中だけ聞き取る設定だよ (いまは充電してないよ)"
-        else -> "Hey Muse: 止まってるよ"
+            "$head: 充電中だけ聞き取る設定だよ (いまは充電してないよ)"
+        else -> "$head: 止まってるよ"
+        }
     }
 
     private fun isCharging(): Boolean {
@@ -433,6 +504,360 @@ class WakeWordListener(
         }
     }
 
+
+    // --- 5.2 日本語方式 (Vosk) ---
+
+    /**
+     * 日本語呼びかけの聞き取りループ。無音ゲート付き:
+     * 静かな間は音量ピークだけ見て Vosk へ流さず、声レベルの音量を
+     * 超えたら直前約0.3秒分 (プリロール) から流し始め、その後約2.5秒
+     * (声が続く間は延長) だけ認識させる。無音に戻ったら最終結果を
+     * 確認して reset() し、待機に戻る。
+     * 認識は単語限定 (Grammar) なので、呼びかけ以外の言葉は
+     * "[unk]" に落ちて誤反応しにくい。音声は端末の外に出ない。
+     */
+    private suspend fun listenLoopVosk(gen: Long) {
+        val model = VoskWakeEngine.ensureModel(context) { message ->
+            if (gen == generation) CharmRuntime.setWakeStatus(message)
+        }
+        if (model == null) return
+        val recognizer = runCatching {
+            Recognizer(model, SAMPLE_RATE.toFloat(), VoskWakeEngine.GRAMMAR)
+        }.getOrNull()
+        if (recognizer == null) {
+            CharmRuntime.setWakeStatus("日本語ウェイク: 認識部品を起動できなかったよ")
+            return
+        }
+        // 公式方式と同じく、閉じたまま聞き取るためCPUを起こし続ける
+        val wakeLock = runCatching {
+            context.getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "maru-charm:ja-wake")
+                ?.apply { setReferenceCounted(false) }
+        }.getOrNull()
+        var record: AudioRecord? = null
+        var recordingCallback: AudioManager.AudioRecordingCallback? = null
+        var audioEffects: List<android.media.audiofx.AudioEffect> = emptyList()
+        try {
+            runCatching { wakeLock?.acquire() }
+            if (gen == generation) {
+                CharmRuntime.setWakeLockHeld(wakeLock?.isHeld == true)
+            }
+            record = openRecord()
+            if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                CharmRuntime.setWakeStatus(
+                    "日本語ウェイク: マイクを開けなかったよ。他のアプリが使ってるかも")
+                return
+            }
+            val audioManager = context.getSystemService(AudioManager::class.java)
+            val sessionId = record.audioSessionId
+            recordingCallback = object : AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(
+                    configs: MutableList<AudioRecordingConfiguration>?,
+                ) {
+                    val mine = configs?.firstOrNull {
+                        it.clientAudioSessionId == sessionId
+                    }
+                    if (mine != null) {
+                        val silenced = mine.isClientSilenced
+                        if (CharmRuntime.wakeMicSilenced != silenced) {
+                            CharmRuntime.setWakeMicSilenced(silenced)
+                            CharmRuntime.noteWakeEvent(
+                                if (silenced) "マイクが無音化された"
+                                else "マイク無音化が解けた")
+                        }
+                    }
+                }
+            }
+            runCatching {
+                audioManager?.registerAudioRecordingCallback(
+                    recordingCallback, Handler(Looper.getMainLooper()))
+            }
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                CharmRuntime.setWakeStatus(
+                    "日本語ウェイク: マイクの録音を始められなかったよ" +
+                        " (状態=${record.recordingState})")
+                return
+            }
+            // 公式方式と同じ方針: エコー除去/ノイズ抑制は切る、AGCは活かす
+            val agc = runCatching { AutomaticGainControl.create(sessionId) }.getOrNull()
+            audioEffects = listOfNotNull(
+                runCatching { AcousticEchoCanceler.create(sessionId) }.getOrNull(),
+                runCatching { NoiseSuppressor.create(sessionId) }.getOrNull(),
+                agc,
+            )
+            audioEffects.forEach { runCatching { it.enabled = it === agc } }
+            if (gen == generation) CharmRuntime.setWakeListening(true)
+            CharmRuntime.setWakeStatus(
+                "日本語ウェイク: 聞き取り中だよ「ねえミューズ」と言ってね" +
+                    if (CharmRuntime.wakeChargingOnly(context)) " (充電中のみ" else " (常時" +
+                    "。閉じたままでも聞き取るよ。音声は端末の外に出ないよ)")
+            val buffer = ShortArray(CHUNK_FRAMES)
+            // プリロール: ゲートが開く直前の音も認識へ渡す (声の頭を落とさない)
+            val preRoll = ArrayDeque<Pair<ShortArray, Int>>()
+            var gateUntilMs = 0L
+            var lastDetectAtMs = 0L
+            var inputPeakRecent = 0
+            var inputPeakRecentAtMs = 0L
+            var inputPeakMax = 0
+            var lastDiagAtMs = 0L
+            var readErrors = 0
+            while (scope.isActive && job?.isActive == true) {
+                if (!shouldListen()) break
+                val read = record.read(
+                    buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
+                if (read < 0) {
+                    readErrors++
+                    if (readErrors >= MAX_READ_ERRORS) {
+                        CharmRuntime.setWakeStatus(
+                            "日本語ウェイク: マイク読み取りが止まったよ" +
+                                " (エラー=$read)。開き直すね")
+                        CharmRuntime.noteWakeEvent("読み取りエラーで開き直す")
+                        scope.launch {
+                            delay(RESTART_DELAY_MS)
+                            refresh()
+                        }
+                        break
+                    }
+                    delay(50)
+                    continue
+                }
+                if (read == 0) {
+                    delay(10)
+                    continue
+                }
+                readErrors = 0
+                var peak = 0
+                for (i in 0 until read) {
+                    val v = kotlin.math.abs(buffer[i].toInt())
+                    if (v > peak) peak = v
+                }
+                val nowMs = SystemClock.elapsedRealtime()
+                if (peak >= inputPeakRecent || nowMs - inputPeakRecentAtMs > 10_000) {
+                    inputPeakRecent = peak; inputPeakRecentAtMs = nowMs
+                }
+                if (peak > inputPeakMax) inputPeakMax = peak
+                if (nowMs - lastDiagAtMs > 1_000) {
+                    lastDiagAtMs = nowMs
+                    CharmRuntime.setWakeInputDiag(
+                        inputPeakRecent, 1f, inputPeakMax, audioSourceName)
+                    CharmRuntime.setWakeAudioDiag(
+                        "音源=$audioSourceName / 入力ピーク直近10秒=$inputPeakRecent" +
+                            " 最大=$inputPeakMax / 無音ゲート=" +
+                            if (nowMs < gateUntilMs) "開" else "閉")
+                }
+                val gateOpen = nowMs < gateUntilMs
+                if (!gateOpen && peak <= GATE_PEAK) {
+                    // 無音ゲート閉: プリロールだけ保持して Vosk へは流さない
+                    preRoll.addLast(buffer.copyOf(read) to read)
+                    while (preRoll.size > PRE_ROLL_CHUNKS) preRoll.removeFirst()
+                    continue
+                }
+                if (!gateOpen) {
+                    // 声レベルを超えた: プリロールから流し始める
+                    while (preRoll.isNotEmpty()) {
+                        val (chunk, len) = preRoll.removeFirst()
+                        recognizer.acceptWaveForm(chunk, len)
+                    }
+                }
+                if (peak > GATE_PEAK) gateUntilMs = nowMs + GATE_HOLD_MS
+                val endpoint = recognizer.acceptWaveForm(buffer, read)
+                val heard = if (endpoint) {
+                    parseVoskText(recognizer.result, "text")
+                } else {
+                    parseVoskText(recognizer.partialResult, "partial")
+                }
+                if (heard.isNotEmpty()) CharmRuntime.setWakeHeard(heard)
+                if (VoskWakeEngine.isWakePhrase(heard) &&
+                    nowMs - lastDetectAtMs >= WAKE_REFRACTORY_MS
+                ) {
+                    lastDetectAtMs = nowMs
+                    CharmRuntime.noteWakeDetected()
+                    CharmRuntime.noteWakeEvent("日本語ウェイクを検出した ($heard)")
+                    gateUntilMs = 0L
+                    preRoll.clear()
+                    runCatching { recognizer.reset() }
+                    onWake()
+                    // 通話が始まるまで少し待ってから条件を再判定する
+                    delay(1_500)
+                } else if (endpoint || nowMs >= gateUntilMs) {
+                    // 発話の区切り / ゲート終了: 最終結果を見て待機へ戻る
+                    val finalText = parseVoskText(recognizer.finalResult, "text")
+                    if (finalText.isNotEmpty()) CharmRuntime.setWakeHeard(finalText)
+                    if (VoskWakeEngine.isWakePhrase(finalText) &&
+                        nowMs - lastDetectAtMs >= WAKE_REFRACTORY_MS
+                    ) {
+                        lastDetectAtMs = nowMs
+                        CharmRuntime.noteWakeDetected()
+                        CharmRuntime.noteWakeEvent(
+                            "日本語ウェイクを検出した ($finalText)")
+                        gateUntilMs = 0L
+                        preRoll.clear()
+                        runCatching { recognizer.reset() }
+                        onWake()
+                        delay(1_500)
+                    } else {
+                        gateUntilMs = 0L
+                        runCatching { recognizer.reset() }
+                    }
+                }
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            CharmRuntime.setWakeStatus(
+                "日本語ウェイク: 聞き取りでエラーが出たよ (${e.javaClass.simpleName})")
+        } finally {
+            if (gen == generation) CharmRuntime.setWakeListening(false)
+            recordingCallback?.let { callback ->
+                runCatching {
+                    context.getSystemService(AudioManager::class.java)
+                        ?.unregisterAudioRecordingCallback(callback)
+                }
+            }
+            if (gen == generation) CharmRuntime.setWakeMicSilenced(null)
+            audioEffects.forEach { runCatching { it.release() } }
+            runCatching { record?.stop() }
+            runCatching { record?.release() }
+            runCatching { recognizer.close() }
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+            if (gen == generation) CharmRuntime.setWakeLockHeld(false)
+            if (gen == generation && job?.isActive != true) {
+                CharmRuntime.setWakeStatus(describeStopped())
+            }
+        }
+    }
+
+    /**
+     * 5.4: オフライン時のローカル音声コマンド聞き取り (Vosk)。
+     * 呼びかけと同じマイク経路で、コマンド語だけを単語限定で聞く。
+     * 無音ゲートは使わず最大 [COMMAND_LISTEN_MS] だけ流し続ける
+     * (短時間なので電池影響は小さい)。動詞まで聞き取れたら即確定し、
+     * 「カメラ」「写真」だけの場合は発話の区切りか時間切れで確定する。
+     */
+    private suspend fun listenLoopVoskCommand(gen: Long) {
+        fun finish(text: String?, voskOk: Boolean) {
+            val callback = synchronized(this) {
+                if (gen != generation) return
+                val cb = commandCallback
+                commandCallback = null
+                cb
+            } ?: return
+            // 結果処理はメインスレッドで (従来の SpeechRecognizer と同じ)
+            Handler(Looper.getMainLooper()).post { callback(text, voskOk) }
+        }
+        val model = VoskWakeEngine.ensureModel(context) { message ->
+            if (gen == generation) CharmRuntime.setWakeStatus(message)
+        }
+        if (model == null) {
+            finish(null, voskOk = false)
+            return
+        }
+        val recognizer = runCatching {
+            Recognizer(model, SAMPLE_RATE.toFloat(), VoskWakeEngine.COMMAND_GRAMMAR)
+        }.getOrNull()
+        if (recognizer == null) {
+            finish(null, voskOk = false)
+            return
+        }
+        val wakeLock = runCatching {
+            context.getSystemService(PowerManager::class.java)
+                ?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "maru-charm:local-cmd")
+                ?.apply { setReferenceCounted(false) }
+        }.getOrNull()
+        var record: AudioRecord? = null
+        var audioEffects: List<android.media.audiofx.AudioEffect> = emptyList()
+        var resultText: String? = null
+        var voskOk = true
+        try {
+            runCatching { wakeLock?.acquire(COMMAND_LISTEN_MS + 5_000) }
+            record = openRecord()
+            if (record == null || record.state != AudioRecord.STATE_INITIALIZED) {
+                voskOk = false
+                return
+            }
+            val sessionId = record.audioSessionId
+            val agc = runCatching { AutomaticGainControl.create(sessionId) }.getOrNull()
+            audioEffects = listOfNotNull(
+                runCatching { AcousticEchoCanceler.create(sessionId) }.getOrNull(),
+                runCatching { NoiseSuppressor.create(sessionId) }.getOrNull(),
+                agc,
+            )
+            audioEffects.forEach { runCatching { it.enabled = it === agc } }
+            record.startRecording()
+            if (record.recordingState != AudioRecord.RECORDSTATE_RECORDING) {
+                voskOk = false
+                return
+            }
+            if (gen == generation) CharmRuntime.setWakeListening(true)
+            // 聞き取り開始の合図。呼びかけの直後に言い始めた言葉は
+            // 拾い損ねることがあるので、この音のあとに言ってもらう。
+            if (!commandQuiet) EarconPlayer.playReadyChime()
+            val buffer = ShortArray(CHUNK_FRAMES)
+            val deadlineMs = SystemClock.elapsedRealtime() + COMMAND_LISTEN_MS
+            var lastHeard = ""
+            while (scope.isActive && job?.isActive == true &&
+                commandCallback != null &&
+                SystemClock.elapsedRealtime() < deadlineMs
+            ) {
+                val read = record.read(
+                    buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
+                if (read < 0) {
+                    delay(50)
+                    continue
+                }
+                if (read == 0) {
+                    delay(10)
+                    continue
+                }
+                val endpoint = recognizer.acceptWaveForm(buffer, read)
+                val heard = if (endpoint) {
+                    parseVoskText(recognizer.result, "text")
+                } else {
+                    parseVoskText(recognizer.partialResult, "partial")
+                }
+                if (heard.isNotEmpty() && heard != "[unk]") {
+                    lastHeard = heard
+                    CharmRuntime.setHeardText(heard)
+                }
+                when {
+                    VoskWakeEngine.isCommandPhrase(heard) -> {
+                        resultText = heard
+                        break
+                    }
+                    endpoint && lastHeard.isNotEmpty() -> {
+                        // 「カメラ」「写真」だけでも区切りで確定する
+                        resultText = lastHeard
+                        break
+                    }
+                    endpoint -> runCatching { recognizer.reset() }
+                }
+            }
+            if (resultText == null && lastHeard.isNotEmpty()) {
+                resultText = lastHeard
+            }
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            // 取り消し時は結果を返さない (呼び出し側が後始末する)
+            throw e
+        } catch (e: Throwable) {
+            CharmRuntime.noteWakeEvent(
+                "ローカル音声コマンドでエラー (${e.javaClass.simpleName})")
+            voskOk = false
+        } finally {
+            if (gen == generation) CharmRuntime.setWakeListening(false)
+            audioEffects.forEach { runCatching { it.release() } }
+            runCatching { record?.stop() }
+            runCatching { record?.release() }
+            runCatching { recognizer.close() }
+            runCatching { if (wakeLock?.isHeld == true) wakeLock.release() }
+        }
+        finish(resultText, voskOk)
+    }
+
+    private fun parseVoskText(json: String?, key: String): String =
+        runCatching { JSONObject(json ?: "").optString(key, "").trim() }
+            .getOrDefault("")
+
     @Volatile private var audioSourceName: String = "未定"
 
     /**
@@ -483,10 +908,95 @@ class WakeWordListener(
         private const val MAX_READ_ERRORS = 20
         // 4.8 自動増幅: 声ピークの目標・最大倍率・ノイズ床・ソフトクリップ
         private const val TARGET_PEAK = 16000f
-        private const val MAX_GAIN = 20f
+        // 5.2: 端末側AGCと二重になって歪みやすいため上限を20→8倍へ
+        private const val MAX_GAIN = 8f
         private const val NOISE_FLOOR_PEAK = 120
         private const val SOFT_CLIP = 24000f
         // 5.0: これ未満の入力ピーク (直近10秒) では検出しても起動しない
         private const val MIN_WAKE_PEAK = 400
+        // 5.2 日本語方式の無音ゲート: 声レベルと判定するピーク、
+        // ゲートを開けておく時間、プリロール (20ms×15=約0.3秒)、不応期
+        private const val GATE_PEAK = 600
+        private const val GATE_HOLD_MS = 2_500L
+        private const val PRE_ROLL_CHUNKS = 15
+        private const val WAKE_REFRACTORY_MS = 2_000L
+        // 5.4: ローカル音声コマンド聞き取りの方式番号と上限時間
+        private const val METHOD_COMMAND = 2
+        private const val COMMAND_LISTEN_MS = 9_000L
+    }
+}
+
+/**
+ * 5.2: Vosk 日本語モデルの保持と呼びかけ判定。
+ * モデル (約99MB展開) の読み込みは重いのでプロセス内で1つだけ持ち、
+ * 画面ON/OFFの開き直しでは再読み込みしない。assets/model-ja から
+ * StorageService.sync で端末内へ展開する (uuid が同じ間は再コピーしない)。
+ */
+object VoskWakeEngine {
+    /**
+     * 単語限定 (Grammar) の呼びかけ候補。"[unk]" で未知語を弾く。
+     * 「さくらもち」はモデルの辞書に単語として無いため「さくら もち」
+     * に分けている (words.txt で確認済み)。
+     */
+    val PHRASES = listOf(
+        "ねえ ミューズ", "ねー ミューズ", "ヘイ ミューズ",
+        "ミューズ", "ねえ さくら もち",
+    )
+    val GRAMMAR: String =
+        (PHRASES + "[unk]").joinToString(prefix = "[\"", separator = "\", \"", postfix = "\"]")
+
+    @Volatile private var model: Model? = null
+
+    @Synchronized
+    fun ensureModel(context: Context, onStatus: (String) -> Unit): Model? {
+        model?.let { return it }
+        return try {
+            onStatus("日本語ウェイク: モデルを準備してるよ (初回だけ少し待ってね)")
+            val path = StorageService.sync(
+                context.applicationContext, "model-ja", "vosk")
+            Model(path).also { model = it }
+        } catch (e: Throwable) {
+            onStatus(
+                "日本語ウェイク: モデルを読み込めなかったよ" +
+                    " (${e.javaClass.simpleName}: ${e.message ?: ""})")
+            null
+        }
+    }
+
+    /**
+     * 5.4: オフライン時のローカル音声コマンド候補 (単語限定)。
+     * 単語はすべてモデルの辞書 (words.txt) にあることを確認済み。
+     * 判定自体は LocalCommandParser が行うので、ここは聞き取りの
+     * 候補を絞るだけ。
+     */
+    val COMMAND_PHRASES = listOf(
+        "ライト つけて", "ライト 付けて", "ライト 消して",
+        "ライト 点灯", "ライト 消灯",
+        "電気 つけて", "電気 消して",
+        "カメラ 起動", "カメラ",
+        "写真 撮って", "写真", "シャッター", "撮って",
+        "閉じて", "やめて",
+    )
+    val COMMAND_GRAMMAR: String =
+        (COMMAND_PHRASES + "[unk]")
+            .joinToString(prefix = "[\"", separator = "\", \"", postfix = "\"]")
+
+    /**
+     * 5.4: 動詞まで聞き取れたコマンドか (即確定してよいか)。
+     * 「カメラ」「写真」だけの部分結果では確定せず、続きを待つ。
+     */
+    fun isCommandPhrase(heard: String): Boolean {
+        val normalized = heard.replace(Regex("[\\s　]+"), " ").trim()
+        if (normalized.isEmpty() || normalized == "[unk]") return false
+        return COMMAND_PHRASES.any {
+            it.contains(" ") && (normalized == it || normalized.endsWith(" $it"))
+        } || normalized in listOf("シャッター", "撮って", "閉じて", "やめて")
+    }
+
+    /** 認識結果が呼びかけか (空白の揺れを吸収して比べる)。 */
+    fun isWakePhrase(heard: String): Boolean {
+        val normalized = heard.replace(Regex("[\\s　]+"), " ").trim()
+        if (normalized.isEmpty() || normalized == "[unk]") return false
+        return PHRASES.any { normalized == it || normalized.endsWith(" $it") }
     }
 }

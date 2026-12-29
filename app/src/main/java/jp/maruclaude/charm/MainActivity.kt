@@ -82,8 +82,18 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 4.8 Hey Muse テスト表示: スコアが境目に届くか目で分かるように。 */
+    /** 4.8 テスト表示 (5.2で方式別): 反応するか目で分かるように。 */
     private fun wakeTestText(): String {
+        if (CharmRuntime.wakeMethod(this) == 0) {
+            return "テスト表示: ${if (CharmRuntime.wakeListening) "聞き取り中" else "停止中"}" +
+                " / 方式=日本語(Vosk)" +
+                "\n音源=${CharmRuntime.wakeSourceName}" +
+                " 入力ピーク直近10秒=${CharmRuntime.wakeInputPeak}" +
+                " 最大=${CharmRuntime.wakeInputPeakMax}" +
+                " 検出=${CharmRuntime.wakeDetectCount}回" +
+                "\n直近の認識: ${CharmRuntime.wakeLastHeard.ifEmpty { "まだないよ" }}" +
+                "\n「ねえミューズ」と言ってみてね"
+        }
         val cutoff = CharmRuntime.wakeCutoff(this)
         val peak = CharmRuntime.wakePeakScore
         // 5.0: 境目と比較されるのは直近5回平均。バーも平均で出す。
@@ -150,7 +160,7 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 5.0", 24f))
+        root.addView(label("まるチャーム 5.5", 24f))
         root.addView(
             label(
                 "Libero Flipの丸画面に自分のMuseアバターを表示して、タップで音声/動画通話、音量下長押しでカメラ質問ができる試作だよ。音量の短押しは通常の音量調整だよ。" +
@@ -329,15 +339,16 @@ class MainActivity : Activity() {
             torchView?.text = CharmRuntime.torchStatus
         })
 
-        root.addView(label("Hey Muse（声で起動・試作）", 18f))
+        root.addView(label("ウェイクワード（声で起動・試作）", 18f))
         root.addView(
             label(
-                "ONにすると「Hey Muse」と言うだけで通話が始まるよ。寝てる時に" +
-                    "「Hey Muse、ライト付けて」と続けて言えるよ。検出は端末の中だけで行って、" +
+                "ONにすると呼びかけだけで通話が始まるよ。寝てる時に" +
+                    "「ねえミューズ、ライト付けて」と続けて言えるよ。検出は端末の中だけで行って、" +
                     "検出前の音声は外に出ないよ。ただしマイクとCPUが起き続けるから電池は減るよ。" +
                     "デフォルトはOFFで、ONにしても充電中だけ聞き取る設定から始まるよ。" +
-                    "公式モデルの評価では、標準感度で検出率は約7割、誤反応は1時間に0.4回くらい" +
-                    " (合成音声での測定)。聞き取り中は通知と丸画面に表示が出るよ。" +
+                    "方式は日本語(Vosk、「ねえミューズ」「ねえ、さくらもち」等)と" +
+                    "公式(Hey Muse、英語発音向け)から選べるよ。デフォルトは日本語だよ。" +
+                    "聞き取り中は通知と丸画面に表示が出るよ。" +
                     "閉じたまま使うには、下の「電池の制限を外す」で制限なしにしてね" +
                     " (端末の省電力で聞き取りが止まるのを防ぐよ)。充電中のみ設定なら" +
                     "充電ケーブルを繋いだまま閉じてね。",
@@ -352,13 +363,14 @@ class MainActivity : Activity() {
         fun refreshWakeSetting() {
             wakeSettingLabel.text =
                 "いま: ${if (CharmRuntime.wakeEnabled(this)) "ON" else "OFF"}" +
+                    " / 方式=${CharmRuntime.wakeMethodLabel(this)}" +
                     " / 感度=${CharmRuntime.wakeSensitivityLabel(this)}" +
                     " / ${if (CharmRuntime.wakeChargingOnly(this)) "充電中のみ" else "常時"}" +
                     " / マイク=${CharmRuntime.wakeMicSourceLabel(this)}"
         }
         refreshWakeSetting()
         root.addView(wakeSettingLabel)
-        root.addView(button("Hey Muse ON / OFF を切り替える") {
+        root.addView(button("ウェイクワード ON / OFF を切り替える") {
             val next = !CharmRuntime.wakeEnabled(this)
             if (next && checkSelfPermission(Manifest.permission.RECORD_AUDIO) !=
                 PackageManager.PERMISSION_GRANTED
@@ -371,10 +383,20 @@ class MainActivity : Activity() {
             refreshWakeSetting()
             LinkForegroundService.refreshWake(this)
             toast(if (next)
-                "Hey MuseをONにしたよ。「Hey Muse」と言ってみてね"
-            else "Hey MuseをOFFにしたよ")
+                "ウェイクワードをONにしたよ。呼びかけてみてね"
+            else "ウェイクワードをOFFにしたよ")
         })
-        root.addView(button("感度を切り替える（低 → 標準 → 高）") {
+        root.addView(button("方式を切り替える（日本語(Vosk) → 公式(Hey Muse)）") {
+            val next = (CharmRuntime.wakeMethod(this) + 1) % 2
+            CharmRuntime.setWakeMethod(this, next)
+            refreshWakeSetting()
+            LinkForegroundService.refreshWake(this)
+            wakeTestView?.text = wakeTestText()
+            toast("方式を「${CharmRuntime.wakeMethodLabel(this)}」にしたよ。" +
+                if (next == 0) "「ねえミューズ」と言ってみてね"
+                else "「Hey Muse」と言ってみてね")
+        })
+        root.addView(button("感度を切り替える（公式方式のみ・低 → 標準 → 高）") {
             val next = (CharmRuntime.wakeSensitivity(this) + 1) % 3
             CharmRuntime.setWakeSensitivity(this, next)
             refreshWakeSetting()
@@ -537,7 +559,8 @@ class MainActivity : Activity() {
             motionLabel.text =
                 "いま: ${if (CharmRuntime.motionEnabled(this)) "ON" else "OFF"}" +
                     " / 強さ=${CharmRuntime.motionStrengthLabel(this)}" +
-                    " / 転倒エフェクト=${if (CharmRuntime.fallEffectEnabled(this)) "ON" else "OFF"}"
+                    " / 転倒エフェクト=${if (CharmRuntime.fallEffectEnabled(this)) "ON" else "OFF"}" +
+                    " / 撫で・引っ張り=${if (CharmRuntime.petTouchEnabled(this)) "ON" else "OFF"}"
         }
         refreshMotion()
         root.addView(motionLabel)
@@ -561,6 +584,24 @@ class MainActivity : Activity() {
                 "転んだときは顔に重ねず、頭の上で回る星と汗マーク、" +
                     "倒れた場所の衝撃線が出るよ。アバターが変わっても" +
                     "ズレないよ。",
+                14f,
+            )
+        )
+        root.addView(button("撫で・引っ張り反応 ON / OFF を切り替える") {
+            val next = !CharmRuntime.petTouchEnabled(this)
+            CharmRuntime.setPetTouchEnabled(this, next)
+            refreshMotion()
+            toast(if (next)
+                "撫で・引っ張り反応をONにしたよ。丸画面やL字表示でなぞってみてね"
+            else "撫で・引っ張り反応をOFFにしたよ")
+        })
+        root.addView(
+            label(
+                "丸画面とL字表示で、アバターをなぞる (行って戻る) と" +
+                    "ハートや星が出て少し跳ねるよ。一方向へ引っぱると伸びて、" +
+                    "離すと戻るよ。強く引っぱって離すと転ぶこともあるよ。" +
+                    "短いタップの通話開始/終了とは競合しないよ。通話中は控えめ、" +
+                    "カメラ中は無効だよ。",
                 14f,
             )
         )
@@ -682,12 +723,11 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 5.0" +
+                appendLine("まるチャーム診断 5.5" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
-                    (if (detailed) {
-                        " / 再接続キック: ${CharmRuntime.reconnectInfo}"
-                    } else "") +
+                    // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
+                    " / 再接続: ${CharmRuntime.reconnectInfo}" +
                     " / 遷移: ${CharmRuntime.connDiag()}")
                 appendLine("アバター: ${CharmRuntime.avatarStatus}" +
                     " / 通話: ${CharmRuntime.callPhase} ${CharmRuntime.callStatus}")

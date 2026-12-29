@@ -1,26 +1,11 @@
-# Build outputs
-build/
+# 署名鍵・ローカル設定・ビルド生成物は入れない
+debug.keystore
+local.properties
 app/build/
 .gradle/
-*.apk
-*.aab
-*.dex
 
-# Local config & toolchains
-local.properties
-deps/
-tools/
-
-# Signing keys & secrets (NEVER commit)
-*.keystore
-*.jks
-*.p12
-*.pem
-*.key
-pairing.json
-
-# IDE
-.idea/
-*.iml
-.DS_Store
-Thumbs.db
+# 5.2 日本語ウェイクワード (Vosk): モデル本体と手動ビルド用AARは
+# fetch-vosk-model.sh がビルド時に公式配布元から取得する
+app/src/main/assets/model-ja/
+deps/vosk-android-*.aar
+deps/jna-*.aar

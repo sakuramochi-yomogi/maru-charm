@@ -17,8 +17,8 @@ android {
         applicationId = "jp.maruclaude.charm"
         minSdk = 33
         targetSdk = 35
-        versionCode = 50
-        versionName = "5.0"
+        versionCode = 55
+        versionName = "5.5"
     }
 
     signingConfigs {
@@ -40,6 +40,11 @@ android {
         }
     }
 
+    // 5.2: Vosk のネイティブライブラリは arm 系だけ入れる
+    ndk {
+        abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -57,4 +62,15 @@ dependencies {
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("com.google.code.gson:gson:2.15.0")
     implementation("org.bouncycastle:bcprov-jdk18on:1.87")
+    // 5.2 日本語ウェイクワード (Vosk)。JNA は vosk-android の依存で入る。
+    // モデル本体は fetch-vosk-model.sh が assets/model-ja へ配置する
+    // (Gitには入れない。.gitignore 対象)。
+    implementation("com.alphacephei:vosk-android:0.3.75")
 }
+
+// 5.2: ビルド前に Vosk 日本語モデルを取得して assets へ配置する
+val fetchVoskModel = tasks.register<Exec>("fetchVoskModel") {
+    workingDir = rootProject.projectDir
+    commandLine("bash", "fetch-vosk-model.sh")
+}
+tasks.named("preBuild") { dependsOn(fetchVoskModel) }

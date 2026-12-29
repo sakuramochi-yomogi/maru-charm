@@ -66,6 +66,18 @@ object EarconPlayer {
         )
     }
 
+    // 5.3: 撫で・引っ張りの喜び音 (短く高めの2音、控えめな音量)。
+    private val petChimePcm: ByteArray by lazy {
+        synthesize(
+            totalDurationMs = 200,
+            tones = listOf(
+                ToneSpec(1318.5, 85, 0, 0.30, 10.0),
+                ToneSpec(1760.0, 120, 65, 0.32, 9.0),
+            ),
+        )
+    }
+
+    fun playPetChime() = playPcmAsync(petChimePcm)
     fun playWakeChime() = playPcmAsync(wakeChimePcm)
     fun playReadyChime() = playPcmAsync(readyChimePcm)
     fun playEndChime() = playPcmAsync(endChimePcm)

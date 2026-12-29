@@ -188,8 +188,26 @@ object CharmRuntime {
         notifyListeners()
     }
 
-    // --- Hey Muse ウェイクワード (2.4 試作) ---
-    /** デフォルトOFF。ONの間だけマイクで "Hey Muse" を聞き取る。 */
+    // --- ウェイクワード (2.4 Hey Muse 試作、5.2 日本語方式を追加) ---
+    /**
+     * ウェイクワード方式 0=日本語 (Vosk、「ねえミューズ」等) /
+     * 1=公式 (Hey Muse)。デフォルトは日本語 (5.2)。公式モデルは
+     * 英語発音向けで日本語だと反応が不安定だったため。
+     */
+    fun wakeMethod(context: Context): Int =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_WAKE_METHOD, 0).coerceIn(0, 1)
+
+    fun setWakeMethod(context: Context, method: Int) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_WAKE_METHOD, method.coerceIn(0, 1)).apply()
+        notifyListeners()
+    }
+
+    fun wakeMethodLabel(context: Context): String =
+        if (wakeMethod(context) == 1) "公式(Hey Muse)" else "日本語(Vosk)"
+
+    /** デフォルトOFF。ONの間だけマイクで呼びかけを聞き取る。 */
     fun wakeEnabled(context: Context): Boolean =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .getBoolean(KEY_WAKE_ENABLED, false)
@@ -247,6 +265,15 @@ object CharmRuntime {
     @Volatile var wakeSourceName: String = "未定"; private set
     @Volatile var wakeDetectCount: Int = 0; private set
     @Volatile var wakeLastDetectAtMs: Long = 0; private set
+    /** 日本語方式 (Vosk) の直近の認識結果 (テスト表示用。呼びかけ語のみ)。 */
+    @Volatile var wakeLastHeard: String = ""; private set
+
+    fun setWakeHeard(value: String) {
+        if (wakeLastHeard != value) {
+            wakeLastHeard = value
+            notifyListeners()
+        }
+    }
 
     fun setWakeListening(value: Boolean) {
         if (wakeListening != value) {
@@ -259,7 +286,9 @@ object CharmRuntime {
     fun setWakeStatus(value: String) {
         if (wakeStatus != value) {
             wakeStatus = value
-            noteWakeEvent(value.removePrefix("Hey Muse: ").take(60))
+            noteWakeEvent(
+                value.removePrefix("Hey Muse: ")
+                    .removePrefix("日本語ウェイク: ").take(60))
             notifyListeners()
         }
     }
@@ -364,6 +393,7 @@ object CharmRuntime {
         val last = if (wakeLastDetectAtMs == 0L) "まだないよ"
             else "${(System.currentTimeMillis() - wakeLastDetectAtMs) / 1000}秒前"
         return "設定=${if (wakeEnabled(context)) "ON" else "OFF"}" +
+            " / 方式=${wakeMethodLabel(context)}" +
             " / 聞き取り中=$wakeListening" +
             " / 感度=${wakeSensitivityLabel(context)}" +
             " / ${if (wakeChargingOnly(context)) "充電中のみ" else "常時"}" +
@@ -374,6 +404,8 @@ object CharmRuntime {
             " 境目=${"%.2f".format(wakeCutoff(context))}" +
             " / 音源=$wakeSourceName 入力ピーク直近10秒=$wakeInputPeak" +
             " 最大=$wakeInputPeakMax 増幅=${"%.1f".format(wakeGain)}倍" +
+            (if (wakeMethod(context) == 0)
+                " / 直近認識=${wakeLastHeard.ifEmpty { "まだないよ" }}" else "") +
             " / $wakeStatus" +
             " / ローカルカメラ中=${localCameraSessionActive()}" +
             " / L字表示中=${isLStandShowing()}" +
@@ -428,6 +460,22 @@ object CharmRuntime {
     fun setFallEffectEnabled(context: Context, enabled: Boolean) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_FALL_EFFECT_ENABLED, enabled).apply()
+        notifyListeners()
+    }
+
+    /**
+     * 撫で・引っ張り反応 (5.3)。丸画面とL字表示でアバターをなぞると
+     * ハート/星と跳ねで喜び、一方向へ引っぱると伸びて、離すと戻る。
+     * デフォルトON。通話中は控えめ (音なし・小さめ)、カメラ/写真中は
+     * 無効。短いタップ (通話開始/終了) とはなぞり距離で分ける。
+     */
+    fun petTouchEnabled(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getBoolean(KEY_PET_TOUCH_ENABLED, true)
+
+    fun setPetTouchEnabled(context: Context, enabled: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_PET_TOUCH_ENABLED, enabled).apply()
         notifyListeners()
     }
 
@@ -502,6 +550,11 @@ object CharmRuntime {
         pendingLocalCameraAtMs = System.currentTimeMillis()
         notifyListeners()
     }
+
+    /** 5.5: ローカルカメラ依頼がまだ受け取られていないか (再起動試行用)。 */
+    fun hasPendingLocalCamera(): Boolean =
+        pendingLocalCameraAction != null &&
+            System.currentTimeMillis() - pendingLocalCameraAtMs <= 30_000
 
     /**
      * 丸画面 (RoundCharmActivity) がいま前面 (onResume中) か (4.7)。
@@ -719,7 +772,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "5.0",
+            version = "5.5",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
@@ -736,7 +789,7 @@ object CharmRuntime {
                 "それ以外は丸画面に出ます。" +
                 "「カメラ起動」「写真撮って」「シャッター」と頼まれたら使ってください。" +
                 "この写真は Muse へは送られません (見せながら質問とは別です)。" +
-                "通話中に「会話終了」「通話終了」「おしまい」と言われたら、" +
+                "通話中に「会話終了」「通話終了」と言われたら、" +
                 "長い返答をせず、すぐに call.hangup で通話を終了してください。" +
                 "なお接続できていないときは、端末内のローカル音声コマンドでも" +
                 "ライトとカメラを操作できるようになっています。" +
@@ -813,9 +866,11 @@ object CharmRuntime {
     private const val KEY_WAKE_SENSITIVITY = "wake_word_sensitivity"
     private const val KEY_WAKE_CHARGING_ONLY = "wake_word_charging_only"
     private const val KEY_WAKE_MIC_SOURCE = "wake_word_mic_source"
+    private const val KEY_WAKE_METHOD = "wake_word_method"
     private const val KEY_MOTION_ENABLED = "avatar_motion_enabled"
     private const val KEY_MOTION_STRENGTH = "avatar_motion_strength"
     private const val KEY_FALL_EFFECT_ENABLED = "avatar_fall_effect_enabled"
+    private const val KEY_PET_TOUCH_ENABLED = "avatar_pet_touch_enabled"
     private const val KEY_LOCAL_VOICE_ENABLED = "local_voice_commands_enabled"
     private const val KEY_L_STAND_ENABLED = "l_stand_mode_enabled"
 }

@@ -44,6 +44,7 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -76,6 +77,14 @@ class RoundCharmActivity : Activity() {
     // 3.2: 転んだときだけ頭上・周囲に出す転倒エフェクト (案A)。
     // 顔のパーツには重ねないので二重目やズレが起きない。
     private lateinit var fallEffectView: FallEffectView
+    // 5.3: 撫で・引っ張りの喜びエフェクト (ハート/星)
+    private lateinit var petEffectView: PetEffectView
+    private var lastPetVibrateAtMs = 0L
+    private var suppressTapUntilMs = 0L
+    private val petTracker = PetGestureTracker(
+        onPet = { x, y, first -> onPetStroke(x, y, first) },
+        onPullRelease = { distance, dirX -> onPullReleased(distance, dirX) },
+    )
     private lateinit var stillView: ImageView
     private lateinit var videoView: TextureView
     private lateinit var liveVideoView: TextureView
@@ -214,6 +223,69 @@ class RoundCharmActivity : Activity() {
     private var fallCount = 0
     private var lastMotionFrameAtMs = 0L
     private var motionDiag = "まだ動いてないよ"
+
+    /**
+     * 5.3: 撫で・引っ張りの検出。タップ自体は止めずに観察だけし、
+     * なぞり距離でジェスチャが成立したら指離しのタップを抑止する。
+     * ボタン (ライト/戻る/再試行) の上から始まったタッチと、
+     * カメラ/写真画面では無効。
+     */
+    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        if (CharmRuntime.petTouchEnabled(this) &&
+            cameraMode == CameraMode.OFF &&
+            !CharmRuntime.photoBusy && !CharmRuntime.photoFailed &&
+            CharmRuntime.photoReply.isEmpty()) {
+            val onButton = event.actionMasked == MotionEvent.ACTION_DOWN &&
+                listOf(backButton, torchButton, retryButton).any { btn ->
+                    btn.visibility == View.VISIBLE &&
+                        event.x >= btn.left && event.x <= btn.right &&
+                        event.y >= btn.top && event.y <= btn.bottom
+                }
+            if (!onButton) {
+                val unit = (rootView.width.takeIf { it > 0 } ?: ROUND_PX)
+                    .toFloat() / ROUND_PX
+                petTracker.onTouch(event, unit)
+                if (petTracker.consumed) {
+                    suppressTapUntilMs = System.currentTimeMillis() + 450
+                }
+            }
+        }
+        return super.dispatchTouchEvent(event)
+    }
+
+    private fun onPetStroke(x: Float, y: Float, first: Boolean) {
+        val unit = (rootView.width.takeIf { it > 0 } ?: ROUND_PX)
+            .toFloat() / ROUND_PX
+        // 通話中は控えめ: ハート少なめ、音なし、振動も弱く間引く
+        petEffectView.burst(x, y, unit,
+            count = if (CharmRuntime.inCall) 3 else 6)
+        val now = System.currentTimeMillis()
+        if (now - lastPetVibrateAtMs > 350) {
+            lastPetVibrateAtMs = now
+            vibrateShort()
+        }
+        if (first && !CharmRuntime.inCall) EarconPlayer.playPetChime()
+    }
+
+    private fun onPullReleased(distancePx: Float, dirX: Float) {
+        val unit = (rootView.width.takeIf { it > 0 } ?: ROUND_PX)
+            .toFloat() / ROUND_PX
+        val cx = rootView.width / 2f
+        val cy = rootView.height * 0.38f
+        petEffectView.burst(cx, cy, unit,
+            count = if (CharmRuntime.inCall) 4 else 8)
+        vibrateShort()
+        if (!CharmRuntime.inCall) {
+            EarconPlayer.playPetChime()
+            // 強く引っぱって離すと転ぶ (転倒エフェクトも出る)
+            if (distancePx >= PetGestureTracker.PULL_FALL_DISTANCE &&
+                System.currentTimeMillis() - fallStartedAtMs > 2600) {
+                fallStartedAtMs = System.currentTimeMillis()
+                fallDirection = dirX
+                fallCount++
+            }
+        }
+    }
 
     private val runtimeListener: () -> Unit = {
         runOnUiThread { if (::ringView.isInitialized) refresh() }
@@ -354,6 +426,18 @@ class RoundCharmActivity : Activity() {
             )
         }
         root.addView(fallEffectView)
+
+        // 5.3: 撫で・引っ張りのハート/星。転倒エフェクトの上、
+        // カメラ・字幕・ボタンより下。タップは透過する。
+        petEffectView = PetEffectView(this).apply {
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            )
+        }
+        root.addView(petEffectView)
 
         // カメラプレビュー (音量下長押しで開く)。アバター映像の上に置く
         cameraView = TextureView(this).apply {
@@ -615,6 +699,9 @@ class RoundCharmActivity : Activity() {
         root.addView(retryButton)
 
         root.setOnClickListener {
+            // 5.3: 撫で・引っ張りが成立したジェスチャの指離しでは
+            // 通話開始/終了タップとして扱わない。
+            if (System.currentTimeMillis() < suppressTapUntilMs) return@setOnClickListener
             when {
                 CharmRuntime.photoReply.isNotEmpty() -> {
                     // 返信のあとそのまま話せる。通話も写真と同じ専用
@@ -662,6 +749,10 @@ class RoundCharmActivity : Activity() {
             }
         }
         root.setOnLongClickListener {
+            if (petTracker.consumed ||
+                System.currentTimeMillis() < suppressTapUntilMs) {
+                return@setOnLongClickListener true
+            }
             if (CharmRuntime.inCall) {
                 // 通話中の長押しは確実に終了 (話している間でも)
                 vibrateShort()
@@ -1341,7 +1432,7 @@ class RoundCharmActivity : Activity() {
         val videoAspect = videoW.toFloat() / videoH
         // 表示後の縦横比 = viewAspect * (scaleX / scaleY) が videoAspect になるよう、
         // 短い辺は画面いっぱい(倍率1)、長い辺だけ拡大して中央クロップする。
-        // ただし0.7はアップになって端が切れたため(実機)、全体に
+        // ただし0.7はアップになって端が切れたため(よもぎ実機)、全体に
         // 設定倍率(全体0.60/小0.75/中0.85/大1.0、デフォルト中)を掛けて、
         // フィットとクロップの中間に寄せる。余白は黒背景に馴染む。
         val zoom = CharmRuntime.liveZoomFactor(this)
@@ -1371,7 +1462,7 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 5.0")
+                appendLine("まるチャーム診断 5.5")
                 appendLine("起動経路: $launchRoute")
                 appendLine("displayId: ${d?.displayId}")
                 appendLine("display rotation: ${d?.rotation}")
@@ -1690,7 +1781,51 @@ class RoundCharmActivity : Activity() {
      * 通話中は通話マイクと競合するので始めない (シャッターは
      * camera.shutter コマンドかタップ/音量下で切る)。
      */
+    private var localShutterVoskActive = false
+
     private fun startLocalShutterListening() {
+        if (!localSaveMode || cameraMode != CameraMode.PREVIEW) return
+        if (CharmRuntime.inCall) return
+        if (localShutterListener != null || localShutterVoskActive) return
+        if (System.currentTimeMillis() > localShutterDeadlineMs) return
+        // 5.5: シャッター待ちも呼びかけ/コマンドで実績のある Vosk
+        // 経路で聞く。従来の端末内 SpeechRecognizer は実機で
+        // 「声が聞こえなかった」になり、シャッターが切れなかった。
+        val started = LinkForegroundService.startShutterListening { text, voskOk ->
+            localShutterVoskActive = false
+            if (!localSaveMode || cameraMode != CameraMode.PREVIEW) {
+                return@startShutterListening
+            }
+            if (!voskOk) {
+                startLocalShutterListeningFallback()
+                return@startShutterListening
+            }
+            val command = text?.let {
+                LocalCommandParser.parse(it, inCameraPreview = true)
+            } ?: LocalCommand.NONE
+            when (command) {
+                LocalCommand.SHUTTER -> {
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=シャッター / 結果=撮影 / 認識=端末内認識(Vosk)")
+                    capturePhoto()
+                }
+                LocalCommand.CLOSE -> {
+                    CharmRuntime.setLocalStatus("ローカル音声: カメラを閉じたよ")
+                    closeCameraMode("音声で閉じた")
+                }
+                else -> mainHandler.postDelayed({
+                    startLocalShutterListening()
+                }, 300)
+            }
+        }
+        if (started) {
+            localShutterVoskActive = true
+            return
+        }
+        startLocalShutterListeningFallback()
+    }
+
+    private fun startLocalShutterListeningFallback() {
         if (!localSaveMode || cameraMode != CameraMode.PREVIEW) return
         if (CharmRuntime.inCall) return
         if (localShutterListener != null) return
@@ -1756,6 +1891,10 @@ class RoundCharmActivity : Activity() {
     }
 
     private fun stopLocalShutterListening() {
+        if (localShutterVoskActive) {
+            localShutterVoskActive = false
+            LinkForegroundService.cancelShutterListening()
+        }
         localShutterListener?.cancel()
         localShutterListener = null
     }
@@ -2292,16 +2431,21 @@ class RoundCharmActivity : Activity() {
     /** 丸画面表示中かつ設定ONのときだけセンサーとアニメーションを回す。 */
     private fun updateMotionRegistration() {
         if (!::avatarContainer.isInitialized) return
-        val shouldRegister = resumed && CharmRuntime.motionEnabled(this)
+        // 5.3: 撫で・引っ張りのアニメーションも同じフレームで回すため、
+        // 動きOFFでも撫で反応ONならフレームだけ動かす (センサーは動きON時のみ)。
+        val motionOn = CharmRuntime.motionEnabled(this)
+        val shouldRegister = resumed && (motionOn || CharmRuntime.petTouchEnabled(this))
         if (shouldRegister && !motionRegistered) {
-            sensorManager = sensorManager
-                ?: getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-            sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-                sensorManager?.registerListener(
-                    motionListener, it, SensorManager.SENSOR_DELAY_UI)
-                motionRegistered = true
+            if (motionOn) {
+                sensorManager = sensorManager
+                    ?: getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                    sensorManager?.registerListener(
+                        motionListener, it, SensorManager.SENSOR_DELAY_UI)
+                }
             }
-            if (motionRegistered && !motionFrameRunning) {
+            motionRegistered = true
+            if (!motionFrameRunning) {
                 motionFrameRunning = true
                 lastMotionFrameAtMs = System.currentTimeMillis()
                 mainHandler.post(motionFrame)
@@ -2326,6 +2470,8 @@ class RoundCharmActivity : Activity() {
             avatarContainer.scaleY = 1f
         }
         if (::fallEffectView.isInitialized) fallEffectView.clear()
+        petTracker.reset()
+        if (::petEffectView.isInitialized) petEffectView.clear()
     }
 
     private fun stepMotion() {
@@ -2409,11 +2555,25 @@ class RoundCharmActivity : Activity() {
             avatarContainer.pivotX = avatarContainer.width / 2f
             avatarContainer.pivotY = avatarContainer.height * 0.70f
         }
-        avatarContainer.translationX = motionPosX + shiftX
-        avatarContainer.translationY = bobY + dropY
-        avatarContainer.rotation = rotation
-        avatarContainer.scaleX = 1f
-        avatarContainer.scaleY = squashY
+        // 5.3: 撫で・引っ張りを合成する。通話中は控えめ (0.4倍)、
+        // カメラ/写真中は無効。引っ張り中は引く方向へ傾いて伸びる。
+        petTracker.update(dt)
+        val petFactor = when {
+            photoUi || !CharmRuntime.petTouchEnabled(this) -> 0f
+            CharmRuntime.inCall -> 0.4f
+            else -> 1f
+        }
+        val petStretch = 1f + (petTracker.stretch(scale) - 1f) * petFactor
+        val pullTilt = (petTracker.pullX / scale * 0.05f)
+            .coerceIn(-7f, 7f) * petFactor
+        avatarContainer.translationX = motionPosX + shiftX +
+            petTracker.pullX * petFactor
+        avatarContainer.translationY = bobY + dropY +
+            petTracker.pullY * petFactor +
+            petTracker.hopY(now, scale) * petFactor
+        avatarContainer.rotation = rotation + pullTilt
+        avatarContainer.scaleX = petStretch
+        avatarContainer.scaleY = squashY * (2f - petStretch).coerceAtLeast(0.9f)
         // 3.2: 転倒エフェクトは倒れている間だけ。倒れるにつれて現れ、
         // 起き上がるにつれて消える。設定OFF・写真UI中は出さない。
         // 頭上・接地の基準点だけをアバターと同じ変換 (回転の中心=
@@ -2467,6 +2627,8 @@ class RoundCharmActivity : Activity() {
             " 回転=${"%.0f".format(rotation)}度" +
             " 転倒=${fallCount}回" +
             " 転倒エフェクト=${if (CharmRuntime.fallEffectEnabled(this)) "ON" else "OFF"}" +
+            " 撫で=${if (CharmRuntime.petTouchEnabled(this)) "ON" else "OFF"}" +
+            "(${petTracker.petCount}回/引っ張り${petTracker.pullCount}回)" +
             " 表示回転=${display?.rotation}"
     }
 

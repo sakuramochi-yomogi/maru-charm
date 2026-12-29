@@ -19,6 +19,7 @@ import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import jp.nuits.muse.protocol.AvatarSync
 import jp.nuits.muse.protocol.ChatMessage
 import jp.nuits.muse.protocol.ChatProblem
@@ -72,6 +73,10 @@ class LinkForegroundService : Service() {
     @Volatile private var lastKickAtMs: Long = 0
     @Volatile private var waitingGeneration: Long = 0
     @Volatile private var consecutiveWaiting: Int = 0
+    // 5.4: core の次回再試行時刻 (elapsedRealtime)。再試行が近い間は
+    // キックでセッションを打ち切らない (トークン更新の途中で
+    // キャンセルすると単回使用トークンを消費しかねないため)。
+    @Volatile private var waitingUntilMs: Long = 0
     private var watchdogJob: Job? = null
     // 2.1: CONNECTING のまま止まった場合の見張りと、閉じたまま
     // (スリープ/Doze) でも再接続が進むための部分ウェイクアップ。
@@ -82,6 +87,7 @@ class LinkForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        instance = this
         registerWakeTriggers()
         // Hey Muse の条件 (通話終了・充電開始など) を定期的に見直す。
         // 条件を満たさない間は AudioRecord を開かないので負荷は小さい。
@@ -227,16 +233,57 @@ class LinkForegroundService : Service() {
      * 判定できなければ接続を待って通常通話へ回す (言葉は繰り返しに
      * なるが、オフラインで何も起きないよりはよい)。
      */
-    private fun startLocalCommandListening() {
+    private fun startLocalCommandListening(attempt: Int = 0) {
         CharmRuntime.setLocalActive(true)
         CharmRuntime.setLocalStatus(
-            "ローカル音声: 接続できてないので端末の中で聞いてるよ。" +
-                "「ライト付けて」「カメラ起動」「写真撮って」と言ってね")
+            if (attempt == 0) {
+                "ローカル音声: 接続できてないので端末の中で聞いてるよ。" +
+                    "合図の音のあと「ライト付けて」「カメラ起動」" +
+                    "「写真撮って」と言ってね"
+            } else {
+                "ローカル音声: 聞き取れなかったよ。合図の音のあと、" +
+                    "もう一度「ライト付けて」「カメラ起動」と言ってね"
+            })
         CharmRuntime.setCall(
             CharmRuntime.CallPhase.IDLE,
             "接続できてないので、ローカルで聞いてるよ",
         )
-        // Hey Muse リスナーを止めてマイクを空ける
+        // 5.4: 端末内 SpeechRecognizer は実機で「声が聞こえなかった」
+        // になったため、呼びかけ検出で実績のある Vosk 経路で
+        // コマンド語だけを聞く。Vosk が使えない場合だけ従来経路へ落とす。
+        wakeListener.startLocalCommandListening { text, voskOk ->
+            if (!voskOk) {
+                startLocalCommandListeningFallback()
+            } else if (text.isNullOrBlank() && attempt == 0 &&
+                CharmRuntime.connState != CharmRuntime.ConnState.CONNECTED &&
+                !CharmRuntime.inCall
+            ) {
+                // 呼びかけ直後に言い始めた言葉を拾い損ねた可能性があるので、
+                // 合図の音を出してもう一度だけ聞く
+                CharmRuntime.setHeardText("")
+                startLocalCommandListening(attempt = 1)
+            } else {
+                onLocalCommandResult(
+                    text,
+                    if (text.isNullOrBlank()) {
+                        android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT
+                    } else {
+                        0
+                    },
+                    onDevice = true,
+                )
+            }
+        }
+    }
+
+    /** 5.4: Vosk 経路が使えない場合の従来経路 (SpeechRecognizer)。 */
+    private fun startLocalCommandListeningFallback() {
+        if (!CharmRuntime.localActive || CharmRuntime.inCall) {
+            CharmRuntime.setLocalActive(false)
+            wakeListener.refresh()
+            return
+        }
+        // ウェイクリスナーを止めてマイクを空ける
         wakeListener.refresh()
         Handler(Looper.getMainLooper()).postDelayed({
             if (!CharmRuntime.localActive || CharmRuntime.inCall) {
@@ -265,7 +312,8 @@ class LinkForegroundService : Service() {
     ) {
         val command = text?.let { LocalCommandParser.parse(it) }
             ?: LocalCommand.NONE
-        val recognizerKind = if (onDevice) "端末内認識" else "通常認識(オフライン優先)"
+        val recognizerKind =
+            if (onDevice) "端末内認識(Vosk)" else "通常認識(オフライン優先)"
         CharmRuntime.setLocalActive(false)
         // 3.5: ローカルコマンド完了後は聞き取り中テキストを残さない
         CharmRuntime.setHeardText("")
@@ -320,6 +368,22 @@ class LinkForegroundService : Service() {
                 // 一瞬走って開いた直後のカメラを閉じてしまうため)。
                 if (!forLStand && !CharmRuntime.roundResumed) {
                     showRoundScreenForWake()
+                }
+                // 5.5: 閉じた状態で依頼が受け取られていない場合は
+                // 少し待って丸画面を起こし直す (前面判定が古い/
+                // ロック画面の裏/起動制限で弾かれた場合の保険)。
+                if (!forLStand) {
+                    scope.launch {
+                        for (delayMs in longArrayOf(1_200L, 2_300L)) {
+                            delay(delayMs)
+                            if (CharmRuntime.hasPendingLocalCamera() &&
+                                !CharmRuntime.isLStandShowing()) {
+                                CharmRuntime.noteWakeEvent(
+                                    "音声カメラ依頼が未受取なので丸画面を起こし直す")
+                                showRoundScreenForWake()
+                            }
+                        }
+                    }
                 }
                 // カメラ中はリスナーを止めたまま (丸画面側が閉じたら再開)
                 wakeListener.refresh()
@@ -416,6 +480,21 @@ class LinkForegroundService : Service() {
         }
         if (CharmRuntime.inCall) return false
         if (job?.isActive != true) return false
+        // 5.4: core の再試行が近い (12秒以内) 間は打ち切らない。
+        // 実機5.3では CONNECTING→待機 を数秒間隔で繰り返しており、
+        // 画面ON/ネットワーク等のキックがそのたびにセッションを
+        // 作り直すと、単回使用の更新トークンのローテーションを
+        // 途中でキャンセルしかねない。再試行までCPUは起こしておく。
+        if (state == CharmRuntime.ConnState.DISCONNECTED) {
+            val remainMs = waitingUntilMs - SystemClock.elapsedRealtime()
+            if (remainMs in 1..KICK_SKIP_RETRY_WITHIN_MS) {
+                acquireWakeLock()
+                CharmRuntime.setReconnectInfo(
+                    "$reason、再試行まであと約${(remainMs + 999) / 1000}秒" +
+                        "なので待つよ (待機${consecutiveWaiting}回目)")
+                return false
+            }
+        }
         val now = System.currentTimeMillis()
         if (now - lastKickAtMs < KICK_THROTTLE_MS) return false
         if (CharmRuntime.store(this).loadPairing() == null) return false
@@ -664,9 +743,11 @@ class LinkForegroundService : Service() {
                 if (!stoppedByUser && isActive && generation == sessionGeneration) {
                     CharmRuntime.setState(
                         CharmRuntime.ConnState.DISCONNECTED,
-                        "接続が終わったよ。メイン画面の「再接続」を押すか、" +
+                        "接続が終わったよ。約10秒後に自動で接続し直すね。" +
                             "長く続くようなら再サインインを試してね(SDKトークンは残ってるよ)",
                     )
+                    // 5.4: run() が戻ったまま誰も起こさない穴を塞ぐ
+                    scheduleSessionRelaunch(generation)
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -674,15 +755,40 @@ class LinkForegroundService : Service() {
                 if (!stoppedByUser && isActive && generation == sessionGeneration) {
                     CharmRuntime.setState(
                         CharmRuntime.ConnState.ERROR,
-                        "接続でエラーが出たよ (${e.javaClass.simpleName})。メイン画面の「再接続」を試してね",
+                        "接続でエラーが出たよ (${e.javaClass.simpleName})。" +
+                            "約10秒後に自動で接続し直すね",
                     )
+                    scheduleSessionRelaunch(generation)
                 }
             } finally {
                 if (gadget === service) {
                     gadget = null
                     if (CharmRuntime.gadgetService === service) CharmRuntime.gadgetService = null
                 }
+                // 5.1: 通信がエラー/終了で終わった片付けでも WakeLock を
+                // 解放する (AWS Quick監査の中指摘)。登録成功時と停止時
+                // だけ解放していたため、エラーが続くと3分タイムアウト
+                // まで起こし続ける経路があった。新しい世代の接続が
+                // 既に始まっている場合はそちらが保持しているので触らない。
+                if (generation == sessionGeneration) releaseWakeLock()
             }
+        }
+    }
+
+    /**
+     * 5.4: セッションが終了/エラーで終わったあとの自動再起動。
+     * 世代が変わっていたら (手動再接続やキックで新しいセッションが
+     * 始まっていたら) 何もしない。
+     */
+    private fun scheduleSessionRelaunch(generation: Long) {
+        acquireWakeLock()
+        scope.launch {
+            delay(SESSION_RELAUNCH_DELAY_MS)
+            if (stoppedByUser || generation != sessionGeneration) return@launch
+            if (job?.isActive == true) return@launch
+            CharmRuntime.setReconnectInfo(
+                "接続が終わっていたので自動で接続し直したよ")
+            launchSession("接続し直してるよ…")
         }
     }
 
@@ -867,11 +973,18 @@ class LinkForegroundService : Service() {
                 CharmRuntime.ConnState.ERROR to
                     "登録が拒否されたよ。SDKトークンは残ってるから、メイン画面で再サインインしてね"
             is ServiceEvent.Connecting -> {
+                waitingUntilMs = 0
                 acquireWakeLock()
                 CharmRuntime.ConnState.CONNECTING to "接続中…"
             }
             is ServiceEvent.Registered -> {
+                // 5.4: 回復条件が後から分かるよう、待機回数を残す
+                if (consecutiveWaiting > 0) {
+                    CharmRuntime.setReconnectInfo(
+                        "待機${consecutiveWaiting}回のあと接続したよ")
+                }
                 consecutiveWaiting = 0
+                waitingUntilMs = 0
                 waitingGeneration++
                 watchdogJob?.cancel()
                 connectingWatchdogJob?.cancel()
@@ -889,6 +1002,8 @@ class LinkForegroundService : Service() {
             is ServiceEvent.Waiting -> {
                 acquireWakeLock()
                 consecutiveWaiting++
+                waitingUntilMs =
+                    SystemClock.elapsedRealtime() + event.delayMs
                 waitingGeneration++
                 scheduleWaitingWatchdog(event.delayMs)
                 val seconds = (minOf(event.delayMs, MAX_WAIT_MS) + 999) / 1000
@@ -918,6 +1033,7 @@ class LinkForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        if (instance === this) instance = null
         localVoiceListener?.cancel()
         localVoiceListener = null
         CharmRuntime.setLocalActive(false)
@@ -994,6 +1110,28 @@ class LinkForegroundService : Service() {
     }
 
     companion object {
+        // 5.5: プレビュー中の音声シャッター待ちを画面側から頼むための参照
+        @Volatile private var instance: LinkForegroundService? = null
+
+        /**
+         * 5.5: プレビュー中の「シャッター」「撮って」「閉じて」を
+         * Vosk 経路で1回聞く (合図音なし)。結果は聞き取れた言葉
+         * (null=聞き取れず) と Vosk が使えたか。サービスが無い/
+         * 通話中は false を返し、呼び出し側は従来経路へ落とす。
+         */
+        fun startShutterListening(
+            callback: (String?, Boolean) -> Unit,
+        ): Boolean {
+            val service = instance ?: return false
+            if (CharmRuntime.inCall) return false
+            service.wakeListener.startLocalCommandListening(quiet = true, callback = callback)
+            return true
+        }
+
+        fun cancelShutterListening() {
+            instance?.wakeListener?.cancelLocalCommandListening()
+        }
+
         private const val CHANNEL = "link"
         private const val WAKE_CHANNEL = "hey-muse"
         private const val NOTIFICATION_ID = 4204
@@ -1003,6 +1141,10 @@ class LinkForegroundService : Service() {
         private const val MAX_WAIT_MS = 15_000L
         // 起こし直しの間引き (refreshトークン単回使用の競合を減らす)。
         private const val KICK_THROTTLE_MS = 10_000L
+        // 5.4: core の再試行がこの時間以内ならキックで打ち切らない。
+        private const val KICK_SKIP_RETRY_WITHIN_MS = 12_000L
+        // 5.4: セッション終了/エラー後の自動再起動までの待ち。
+        private const val SESSION_RELAUNCH_DELAY_MS = 10_000L
         // CONNECTING がこの時間を超えたら「止まっている」とみなして
         // 画面ON等のキックで起こし直してよい。
         private const val CONNECTING_STALE_MS = 12_000L

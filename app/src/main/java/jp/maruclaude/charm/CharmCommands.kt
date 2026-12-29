@@ -313,6 +313,26 @@ object CharmCommands {
         if (!forLStand && !CharmRuntime.roundResumed) {
             showRoundScreenForCamera(context, action)
         }
+        // 5.5: 閉じた状態で起動しない対策。丸画面が前面のはずでも
+        // 依頼が受け取られていない (前面判定が古い/ロック画面の裏/
+        // バックグラウンド起動制限で弾かれた) 場合は、少し待って
+        // フルスクリーン通知+直接起動をもう一度投げる。依頼が残って
+        // いる間はカメラはまだ開いていないので、onPause で開いた
+        // 直後のカメラを閉じてしまう心配はない。
+        if (!forLStand) {
+            val appContext = context.applicationContext
+            val handler = Handler(Looper.getMainLooper())
+            for (delayMs in longArrayOf(1_200L, 3_500L)) {
+                handler.postDelayed({
+                    if (CharmRuntime.hasPendingLocalCamera() &&
+                        !CharmRuntime.isLStandShowing()) {
+                        CharmRuntime.noteWakeEvent(
+                            "音声カメラ依頼が未受取なので丸画面を起こし直す")
+                        showRoundScreenForCamera(appContext, action)
+                    }
+                }, delayMs)
+            }
+        }
         return JSONObject()
             .put("camera", action)
             .put("display", if (forLStand) "lstand" else "round")

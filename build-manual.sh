@@ -17,8 +17,12 @@ OUT="app/build/outputs/apk/debug/app-debug.apk"
 PKG="jp.maruclaude.charm"
 DEPS="deps"
 
+# 5.2: 日本語ウェイクワード (Vosk) のモデルとAARを用意する
+# (モデル本体はGitに入れず、公式配布元から取得してassetsへ配置)
+./fetch-vosk-model.sh
+
 rm -rf "$WORK"
-mkdir -p "$WORK/gen" "$WORK/classes" "$WORK/dex" "$WORK/aar-core" "$WORK/aar-media" "$(dirname "$OUT")"
+mkdir -p "$WORK/gen" "$WORK/classes" "$WORK/dex" "$WORK/aar-core" "$WORK/aar-media" "$WORK/aar-vosk" "$WORK/aar-jna" "$(dirname "$OUT")"
 
 echo "[1/7] aapt2 compile"
 "$BT/aapt2" compile --dir app/src/main/res -o "$WORK/res.zip"
@@ -31,14 +35,16 @@ sed "s|<manifest |<manifest package=\"$PKG\" |" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   --min-sdk-version 33 --target-sdk-version 35 \
-  --version-code 50 --version-name 5.0 \
+  --version-code 55 --version-name 5.5 \
   "$WORK/res.zip"
 
-echo "[3/7] AAR展開 (core + media-rtc)"
+echo "[3/7] AAR展開 (core + media-rtc + vosk + jna)"
 (cd "$WORK/aar-core" && unzip -qo "../../../../$DEPS/core-v0.4.0.aar")
 (cd "$WORK/aar-media" && unzip -qo "../../../../$DEPS/media-rtc-v0.4.0.aar")
+(cd "$WORK/aar-vosk" && unzip -qo "../../../../$DEPS/vosk-android-0.3.75.aar")
+(cd "$WORK/aar-jna" && unzip -qo "../../../../$DEPS/jna-5.18.1.aar")
 
-CP="$ANDROID_JAR:$WORK/classes:$WORK/aar-core/classes.jar:$WORK/aar-media/classes.jar:$DEPS/coroutines.jar:$DEPS/coroutines-core.jar:$DEPS/okhttp.jar:$DEPS/okio.jar:$DEPS/gson.jar:$DEPS/bcprov.jar:$DEPS/annotations.jar:$KOTLINC_HOME/lib/kotlin-stdlib.jar"
+CP="$ANDROID_JAR:$WORK/classes:$WORK/aar-core/classes.jar:$WORK/aar-media/classes.jar:$WORK/aar-vosk/classes.jar:$WORK/aar-jna/classes.jar:$DEPS/coroutines.jar:$DEPS/coroutines-core.jar:$DEPS/okhttp.jar:$DEPS/okio.jar:$DEPS/gson.jar:$DEPS/bcprov.jar:$DEPS/annotations.jar:$KOTLINC_HOME/lib/kotlin-stdlib.jar"
 
 echo "[4/7] javac (R.java)"
 find "$WORK/gen" -name '*.java' > "$WORK/java-sources.txt"
@@ -57,6 +63,8 @@ echo "[6/7] d8"
   $(find "$WORK/classes" -name '*.class') \
   "$WORK/aar-core/classes.jar" \
   "$WORK/aar-media/classes.jar" \
+  "$WORK/aar-vosk/classes.jar" \
+  "$WORK/aar-jna/classes.jar" \
   "$DEPS/coroutines.jar" "$DEPS/coroutines-core.jar" \
   "$DEPS/okhttp.jar" "$DEPS/okio.jar" "$DEPS/gson.jar" \
   "$DEPS/bcprov.jar" "$DEPS/annotations.jar" \
@@ -90,8 +98,17 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
                     abi = os.path.relpath(root, jni_libs)
                     z.write(full, f"lib/{abi}/{name}",
                             compress_type=zipfile.ZIP_STORED)
-    # ネイティブライブラリ(libmuse_opus.so等)。無圧縮で入れる
-    for aar in ("aar-core", "aar-media"):
+    # アプリのassets (5.2: Vosk日本語モデル model-ja/)
+    assets_dir = os.path.join("app", "src", "main", "assets")
+    if os.path.isdir(assets_dir):
+        for root, _dirs, files in os.walk(assets_dir):
+            for name in files:
+                full = os.path.join(root, name)
+                arc = os.path.join("assets", os.path.relpath(full, assets_dir))
+                z.write(full, arc)
+    # ネイティブライブラリ(libmuse_opus.so等)。無圧縮で入れる。
+    # vosk/jna は arm64-v8a / armeabi-v7a だけ入れる (x86系は不要)
+    for aar in ("aar-core", "aar-media", "aar-vosk", "aar-jna"):
         jni_dir = os.path.join(work, aar, "jni")
         if os.path.isdir(jni_dir):
             for root, _dirs, files in os.walk(jni_dir):
@@ -99,6 +116,8 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
                     if name.endswith(".so"):
                         full = os.path.join(root, name)
                         abi = os.path.relpath(root, jni_dir)
+                        if abi not in ("arm64-v8a", "armeabi-v7a"):
+                            continue
                         z.write(full, f"lib/{abi}/{name}",
                                 compress_type=zipfile.ZIP_STORED)
 PY

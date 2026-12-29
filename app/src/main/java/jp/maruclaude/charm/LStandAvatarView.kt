@@ -33,6 +33,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.provider.MediaStore
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -49,7 +50,7 @@ import java.io.File
  * 閉じたときの丸画面の表示・倍率・復帰動作へ影響させない。
  * 公式同期アバター (待機/起床/作業動画・静止画)、通話中ライブ映像、
  * 通話状態リング、字幕、転倒エフェクトを、上半分の大きさに追従する
- * 大きな四角 (角丸) の中に表示する (4.0: 実機スクショで
+ * 大きな四角 (角丸) の中に表示する (4.0: よもぎ実機スクショで
  * 円の中に四角い映像と白い角が残ったため、無理に丸くせず四角表示に
  * した。表示倍率でできる余白はアバター端の色で埋める)。
  *
@@ -71,6 +72,9 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
     private var cameraSessionOwned = false
     // 4.5: 音声シャッターの自動撮影リトライ残り回数
     private var pendingAutoCaptureAttempts = 0
+    // 5.5: プレビュー中の音声シャッター待ち (Vosk経路)
+    private var shutterListening = false
+    private var shutterDeadlineMs = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     // 4.4: avatarContainerは固定の枠 (余白色の背景ごと動かさない)。
@@ -105,6 +109,16 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         isClickable = false
         isFocusable = false
     }
+    // 5.3: 撫で・引っ張りの喜びエフェクト (ハート/星)。タップ透過。
+    private val petEffectView = PetEffectView(context).apply {
+        isClickable = false
+        isFocusable = false
+    }
+    private var lastPetVibrateAtMs = 0L
+    private val petTracker = PetGestureTracker(
+        onPet = { x, y, first -> onPetStroke(x, y, first) },
+        onPullRelease = { distance, dirX -> onPullReleased(distance, dirX) },
+    )
     private val messageView = TextView(context).apply {
         textSize = 18f
         setTextColor(Color.DKGRAY)
@@ -266,6 +280,7 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         // マスクView自体を置かない (角は四角のまま)。
         addView(ringView)
         addView(fallEffectView)
+        addView(petEffectView)
         addView(messageView)
         addView(statusView)
         addView(subtitleView)
@@ -337,6 +352,10 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
             MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY),
         )
+        petEffectView.measure(
+            MeasureSpec.makeMeasureSpec(w, MeasureSpec.EXACTLY),
+            MeasureSpec.makeMeasureSpec(h, MeasureSpec.EXACTLY),
+        )
         val pillWidth = (diameter * 0.92f).toInt().coerceAtLeast(0)
         val pillSpec = MeasureSpec.makeMeasureSpec(pillWidth, MeasureSpec.AT_MOST)
         val wrapSpec = MeasureSpec.makeMeasureSpec(h, MeasureSpec.AT_MOST)
@@ -361,6 +380,7 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         photoView.layout(circleLeft, circleTop, right, bottom)
         ringView.layout(circleLeft, circleTop, right, bottom)
         fallEffectView.layout(0, 0, w, h)
+        petEffectView.layout(0, 0, w, h)
         // 案内文は四角の中央、状態・字幕は四角の下部 (字幕が一番下)
         messageView.layout(
             (w - messageView.measuredWidth) / 2,
@@ -413,6 +433,68 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
                 applyLiveVideoTransform(force = true)
                 applyCameraTransform()
             }
+        }
+    }
+
+    /**
+     * 5.3: 撫で・引っ張りの検出 (丸画面と同じ判定)。
+     * 下半分の操作ボタンはこのViewの外にあるので競合しない。
+     * カメラ中は無効。ジェスチャ成立時だけタッチを消費する。
+     */
+    override fun onTouchEvent(event: MotionEvent): Boolean {
+        if (!active || cameraOpen || !CharmRuntime.petTouchEnabled(context)) {
+            return super.onTouchEvent(event)
+        }
+        val unit = (circleSize.takeIf { it > 0 } ?: 466).toFloat() / 466f
+        petTracker.onTouch(event, unit)
+        return petTracker.consumed || super.onTouchEvent(event)
+    }
+
+    private fun petUnit(): Float =
+        (circleSize.takeIf { it > 0 } ?: 466).toFloat() / 466f
+
+    private fun onPetStroke(x: Float, y: Float, first: Boolean) {
+        petEffectView.burst(x, y, petUnit(),
+            count = if (CharmRuntime.inCall) 3 else 6)
+        val now = System.currentTimeMillis()
+        if (now - lastPetVibrateAtMs > 350) {
+            lastPetVibrateAtMs = now
+            vibrateShort()
+        }
+        if (first && !CharmRuntime.inCall) EarconPlayer.playPetChime()
+    }
+
+    private fun onPullReleased(distancePx: Float, dirX: Float) {
+        petEffectView.burst(
+            circleLeft + circleSize / 2f,
+            circleTop + circleSize * 0.38f,
+            petUnit(),
+            count = if (CharmRuntime.inCall) 4 else 8,
+        )
+        vibrateShort()
+        if (!CharmRuntime.inCall) {
+            EarconPlayer.playPetChime()
+            if (distancePx >= PetGestureTracker.PULL_FALL_DISTANCE &&
+                System.currentTimeMillis() - fallStartedAtMs > 2600) {
+                fallStartedAtMs = System.currentTimeMillis()
+                fallDirection = dirX
+            }
+        }
+    }
+
+    private fun vibrateShort() {
+        runCatching {
+            val vibrator = if (android.os.Build.VERSION.SDK_INT >= 31) {
+                (context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE)
+                    as? android.os.VibratorManager)?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                context.getSystemService(Context.VIBRATOR_SERVICE)
+                    as? android.os.Vibrator
+            }
+            vibrator?.vibrate(
+                android.os.VibrationEffect.createOneShot(
+                    25, android.os.VibrationEffect.DEFAULT_AMPLITUDE))
         }
     }
 
@@ -493,6 +575,8 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             " 状態文言=${vis(statusView)}" +
             " surface=$surfaceReady prepared=$playerPrepared" +
             " playing=$playing" +
+            " 撫で=${if (CharmRuntime.petTouchEnabled(context)) "ON" else "OFF"}" +
+            "(${petTracker.petCount}回/引っ張り${petTracker.pullCount}回)" +
             " エラー=${lastError ?: "なし"}"
     }
 
@@ -958,17 +1042,21 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
     // --- 動き・転倒エフェクト ---
 
     private fun updateMotionRegistration() {
+        // 5.3: 撫で・引っ張りのアニメーションも同じフレームで回す。
+        val motionOn = CharmRuntime.motionEnabled(context)
         val shouldRegister = active && !cameraOpen &&
-            CharmRuntime.motionEnabled(context)
+            (motionOn || CharmRuntime.petTouchEnabled(context))
         if (shouldRegister && !motionRegistered) {
-            sensorManager = sensorManager
-                ?: context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-            sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
-                sensorManager?.registerListener(
-                    motionListener, it, SensorManager.SENSOR_DELAY_UI)
-                motionRegistered = true
+            if (motionOn) {
+                sensorManager = sensorManager
+                    ?: context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
+                sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let {
+                    sensorManager?.registerListener(
+                        motionListener, it, SensorManager.SENSOR_DELAY_UI)
+                }
             }
-            if (motionRegistered && !motionFrameRunning) {
+            motionRegistered = true
+            if (!motionFrameRunning) {
                 motionFrameRunning = true
                 lastMotionFrameAtMs = System.currentTimeMillis()
                 mainHandler.post(motionFrame)
@@ -991,6 +1079,8 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         motionContainer.scaleX = 1f
         motionContainer.scaleY = 1f
         fallEffectView.clear()
+        petTracker.reset()
+        petEffectView.clear()
     }
 
     private fun stepMotion() {
@@ -1069,11 +1159,28 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             motionContainer.pivotX = motionContainer.width / 2f
             motionContainer.pivotY = motionContainer.height * 0.70f
         }
-        motionContainer.translationX = motionPosX + shiftX
-        motionContainer.translationY = bobY + dropY
-        motionContainer.rotation = rotation
-        motionContainer.scaleX = fallFit
-        motionContainer.scaleY = squashY * fallFit
+        // 5.3: 撫で・引っ張りを合成。枠内に収めるため引っ張り移動は
+        // 丸画面より弱め、通話中はさらに控えめ。カメラ中は無効
+        // (updateMotionRegistrationでフレーム自体が止まる)。
+        petTracker.update(dt)
+        val petFactor = when {
+            !CharmRuntime.petTouchEnabled(context) -> 0f
+            CharmRuntime.inCall -> 0.25f
+            else -> 0.55f
+        }
+        val petStretch = 1f + (petTracker.stretch(scale) - 1f) *
+            (petFactor / 0.55f).coerceAtMost(1f)
+        val pullTilt = (petTracker.pullX / scale * 0.05f)
+            .coerceIn(-7f, 7f) * (petFactor / 0.55f).coerceAtMost(1f)
+        motionContainer.translationX = motionPosX + shiftX +
+            petTracker.pullX * petFactor
+        motionContainer.translationY = bobY + dropY +
+            petTracker.pullY * petFactor +
+            petTracker.hopY(now, scale) * (petFactor / 0.55f).coerceAtMost(1f)
+        motionContainer.rotation = rotation + pullTilt
+        motionContainer.scaleX = fallFit * petStretch
+        motionContainer.scaleY = squashY * fallFit *
+            (2f - petStretch).coerceAtLeast(0.9f)
         // 転倒エフェクト (案A): 顔には重ねず頭上・周囲へ星/汗/衝撃線
         val effectAlpha = if (!CharmRuntime.fallEffectEnabled(context) ||
             fallT >= 1f) 0f
@@ -1135,6 +1242,11 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         onCameraStateChanged?.invoke(true)
         refresh()
         if (cameraView.isAvailable) startCamera()
+        // 5.5: L字プレビューでも「シャッター」で撮れるよう聞き取る
+        // (従来はL字に音声シャッター待ち自体が無かった)。
+        // 通話中は通話マイクと競合するので始めない。
+        shutterDeadlineMs = System.currentTimeMillis() + 90_000
+        startShutterListening()
         return true
     }
 
@@ -1178,7 +1290,43 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         }
     }
 
+    private fun startShutterListening() {
+        if (!cameraOpen || shutterListening) return
+        if (CharmRuntime.inCall) return
+        if (System.currentTimeMillis() > shutterDeadlineMs) return
+        val started = LinkForegroundService.startShutterListening { text, voskOk ->
+            shutterListening = false
+            if (!cameraOpen) return@startShutterListening
+            if (!voskOk) return@startShutterListening
+            val command = text?.let {
+                LocalCommandParser.parse(it, inCameraPreview = true)
+            } ?: LocalCommand.NONE
+            when (command) {
+                LocalCommand.SHUTTER -> {
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=シャッター / 結果=L字画面で撮影" +
+                            " / 認識=端末内認識(Vosk)")
+                    capturePhoto()
+                }
+                LocalCommand.CLOSE -> {
+                    CharmRuntime.setLocalStatus("ローカル音声: カメラを閉じたよ")
+                    closeCameraMode()
+                }
+                else -> mainHandler.postDelayed({ startShutterListening() }, 300)
+            }
+        }
+        if (started) shutterListening = true
+    }
+
+    private fun stopShutterListening() {
+        if (shutterListening) {
+            shutterListening = false
+            LinkForegroundService.cancelShutterListening()
+        }
+    }
+
     fun closeCameraMode() {
+        stopShutterListening()
         pendingAutoCaptureAttempts = 0
         if (cameraSessionOwned) {
             cameraSessionOwned = false
