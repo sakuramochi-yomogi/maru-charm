@@ -277,7 +277,7 @@ object CharmCommands {
         val game = listOf(
             Command(
                 name = "game.state",
-                description = "L字モード下半分のオセロの最新盤面を返します (要約・石配置・石数・手番・直近手・合法手。子供=白、さくらもち=黒の弱めCPU)。オセロ・盤面・石数・手番について答える前には推測せず、必ずその都度これを呼んでください。子供が打つたび盤面は変わります。",
+                description = "L字モード下半分のオセロの最新盤面を返します (要約・石配置・石数・手番・直近手・合法手。子供=白、ミューズ=黒の弱めCPU)。オセロ・盤面・石数・手番について答える前には推測せず、必ずその都度これを呼んでください。子供が打つたび盤面は変わります。",
             ) { _ ->
                 JSONObject()
                     .put("playing", CharmRuntime.othelloPlaying)

@@ -1467,7 +1467,7 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 6.3")
+                appendLine("まるチャーム診断 6.5")
                 appendLine("起動経路: $launchRoute")
                 appendLine("丸画面起動: ${CharmRuntime.roundLaunchDiag}")
                 appendLine("カメラ依頼: ${CharmRuntime.pendingLocalCameraDiag()}")

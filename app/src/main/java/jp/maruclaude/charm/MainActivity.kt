@@ -55,6 +55,11 @@ class MainActivity : Activity() {
     private var lCameraButton: Button? = null
     private var lShutterButton: Button? = null
     private var lStandStatusLabel: TextView? = null
+    // 6.5: ブロック崩し/ジャンケンの遅延処理を、画面を離れたときに
+    // 必ず止められるようフィールドに持つ (裏で60fps回り続ける・
+    // 切替先のステータスを上書きする問題の対策)。
+    private var breakoutView: BreakoutView? = null
+    private var cancelJanken: (() -> Unit)? = null
     // 3.9 L字スタンド: 開閉角度はメイン画面が前面の間だけ監視する
     private val mainHandler = Handler(Looper.getMainLooper())
     private var mainResumed = false
@@ -200,9 +205,9 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 6.3", 24f))
+        root.addView(label("まるチャーム 6.5", 24f))
         root.addView(label(
-            "丸画面とL字で、さくらもちと話したり遊んだりできるよ。説明はタップで開くよ。",
+            "丸画面とL字で、ミューズと話したり遊んだりできるよ。説明はタップで開くよ。",
             14f,
         ))
         statusView = label("状態: ${CharmRuntime.status}", 16f)
@@ -768,7 +773,7 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 6.3" +
+                appendLine("まるチャーム診断 6.5" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
                     // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
@@ -981,6 +986,9 @@ class MainActivity : Activity() {
     }
 
     private fun exitLStandMode(manual: Boolean) {
+        // 6.5: L字を閉じたらゲームのループ/遅延を必ず止める
+        breakoutView?.pause()
+        cancelJanken?.invoke()
         if (!lStandActive) return
         val angle = currentHingeAngle
         // 手動で閉じたら、同じ開閉の間 (終了しきい値を越えるまで)
@@ -1123,6 +1131,7 @@ class MainActivity : Activity() {
         // タップ (通話開始/終了・割り込み) には届かない。
         val othello = OthelloView(this)
         val breakout = BreakoutView(this)
+        breakoutView = breakout
         val gameStatus = TextView(this).apply {
             textSize = 17f
             setTextColor(Color.WHITE)
@@ -1143,8 +1152,15 @@ class MainActivity : Activity() {
         var jankenLosses = 0
         var jankenDraws = 0
         var jankenBusy = false
+        var jankenRunnable: Runnable? = null
+        fun cancelJankenPending() {
+            jankenRunnable?.let { mainHandler.removeCallbacks(it) }
+            jankenRunnable = null
+            jankenBusy = false
+        }
+        cancelJanken = { cancelJankenPending() }
         val jankenMine = TextView(this).apply {
-            text = "さくらもち: ？？？"
+            text = "ミューズ: ？？？"
             textSize = 34f
             setTextColor(Color.WHITE)
             gravity = android.view.Gravity.CENTER
@@ -1176,11 +1192,13 @@ class MainActivity : Activity() {
         fun playJanken(mine: Int) {
             if (jankenBusy) return
             jankenBusy = true
-            jankenMine.text = "さくらもち: ジャン…ケン…"
+            jankenMine.text = "ミューズ: ジャン…ケン…"
             jankenResult.text = "きみ: ${jankenHands[mine]}"
-            mainHandler.postDelayed({
+            // 6.5: 遅延処理を保持し、切替/閉じる/onPauseで
+            // キャンセルできるようにする。
+            val runnable = Runnable {
                 val cpu = (0..2).random()
-                jankenMine.text = "さくらもち: ${jankenHands[cpu]}"
+                jankenMine.text = "ミューズ: ${jankenHands[cpu]}"
                 val diff = (mine - cpu + 3) % 3
                 when (diff) {
                     0 -> {
@@ -1198,13 +1216,16 @@ class MainActivity : Activity() {
                     else -> {
                         jankenLosses++
                         jankenStreak = 0
-                        jankenResult.text = "さくらもちの勝ち!"
+                        jankenResult.text = "ミューズの勝ち!"
                     }
                 }
                 jankenScore.text = jankenScoreText()
                 gameStatus.text = "ジャンケン: ${jankenScoreText()}"
                 jankenBusy = false
-            }, 700)
+                jankenRunnable = null
+            }
+            jankenRunnable = runnable
+            mainHandler.postDelayed(runnable, 700)
         }
         val jankenControls = row(
             bigButton("✊ グー") { playJanken(0) },
@@ -1226,7 +1247,7 @@ class MainActivity : Activity() {
             baseStateChanged?.invoke(text)
             runOnUiThread {
                 othelloFirst.text =
-                    if (othello.isChildFirst()) "先手: きみ" else "先手: さくらもち"
+                    if (othello.isChildFirst()) "先手: きみ" else "先手: ミューズ"
             }
         }
         othello.reset(childFirst = true)
@@ -1249,7 +1270,12 @@ class MainActivity : Activity() {
             it.minHeight = 110
         }
         fun selectGame(name: String) {
+            // 6.5: ゲーム切替でジャンケンの遅延結果が
+            // 切替先のステータスを上書きしないようにする。
+            cancelJankenPending()
             currentGame = name
+            // 6.5: オセロを表示し直したら止まった手番を再開する
+            if (name == "othello") othello.resumeIfNeeded()
             othello.visibility = if (name == "othello") View.VISIBLE else View.GONE
             breakout.visibility = if (name == "breakout") View.VISIBLE else View.GONE
             jankenPanel.visibility = if (name == "janken") View.VISIBLE else View.GONE
@@ -1268,7 +1294,7 @@ class MainActivity : Activity() {
                 "breakout" -> "ブロック崩し: スタートを押して、指でなぞってね"
                 "janken" -> "ジャンケン: ${jankenScoreText()}"
                 else -> CharmRuntime.othelloSummary.ifBlank {
-                    "白(きみ) 2 - 黒(さくらもち) 2 / きみの番だよ"
+                    "白(きみ) 2 - 黒(ミューズ) 2 / きみの番だよ"
                 }
             }
         }
@@ -1414,7 +1440,11 @@ class MainActivity : Activity() {
             gameToggle.text = if (gameOpen) "ゲームを閉じる" else "ミニゲーム"
             chatToggle.text =
                 if (chatOpen) "一覧を閉じる" else "チャットを選ぶ"
-            if (!gameOpen) breakout.pause()
+            if (!gameOpen) {
+                breakout.pause()
+                // 6.5: ゲームを閉じたらジャンケン遅延も止める
+                cancelJankenPending()
+            }
         }
         chatToggle.setOnClickListener {
             chatOpen = !chatOpen
@@ -1547,6 +1577,10 @@ class MainActivity : Activity() {
     }
 
     override fun onPause() {
+        // 6.5: 裏へ回ったらブロック崩しのループと
+        // ジャンケンの遅延処理を止める (電池消費・上書き防止)。
+        breakoutView?.pause()
+        cancelJanken?.invoke()
         mainResumed = false
         CharmRuntime.setMainResumed(false)
         // 5.7: 前面でない間はL字表示 (四角枠) を隠す。本体を閉じて
@@ -1571,6 +1605,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        breakoutView?.pause()
+        cancelJanken?.invoke()
         mainResumed = false
         CharmRuntime.setMainResumed(false)
         unregisterHingeSensor()

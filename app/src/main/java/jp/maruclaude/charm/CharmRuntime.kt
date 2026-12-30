@@ -932,7 +932,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "6.3",
+            version = "6.5",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
@@ -956,7 +956,7 @@ object CharmRuntime {
                 "本体をL字 (約90度) で置くと、メイン画面の上半分にも" +
                 "丸型のアバターが表示されます (L字スタンドモード)。" +
                 "L字の下半分では子供とオセロで遊べます (子供=白、" +
-                "さくらもち=黒の弱めCPU)。通話しながらでも盤を触れます。" +
+                "ミューズ=黒の弱めCPU)。通話しながらでも盤を触れます。" +
                 "【重要】オセロ・盤面・石の数・手番・直近手・合法手・" +
                 "勝敗について話すときは、推測で答えず、必ずその都度" +
                 " game.state コマンドを呼んで最新の盤面を読んでから" +

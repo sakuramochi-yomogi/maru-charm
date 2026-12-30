@@ -132,17 +132,27 @@ class BreakoutView(context: Context) : View(context) {
         if (dt <= 0f) return
         ballX += ballVx * dt
         ballY += ballVy * dt
+        // 6.5: 描画半径は幅基準 (ballR * width) なので、縦方向の
+        // 当たり判定はアスペクト比で補正する。横長の下半分パネルで
+        // 見た目のボールがパドルにめり込んでから跳ね返る・下端より
+        // 手前で消えるズレをなくす。
+        val ballRy = if (height > 0) ballR * width / height else ballR
         // 壁
         if (ballX < ballR) { ballX = ballR; ballVx = abs(ballVx) }
         if (ballX > 1f - ballR) { ballX = 1f - ballR; ballVx = -abs(ballVx) }
-        if (ballY < ballR) { ballY = ballR; ballVy = abs(ballVy) }
+        if (ballY < ballRy) { ballY = ballRy; ballVy = abs(ballVy) }
         // パドル
-        if (ballVy > 0f && ballY + ballR >= paddleY && ballY < paddleY + 0.03f &&
+        if (ballVy > 0f && ballY + ballRy >= paddleY && ballY < paddleY + 0.03f &&
             abs(ballX - paddleX) <= paddleW / 2f + ballR
         ) {
-            ballY = paddleY - ballR
+            ballY = paddleY - ballRy
             val offset = ((ballX - paddleX) / (paddleW / 2f)).coerceIn(-1f, 1f)
             ballVx = offset * 0.45f
+            // 6.5: パドル中央で横速度がほぼ0になると真上に往復して
+            // 残りのブロックを壊せなくなるため下限を付ける。
+            if (abs(ballVx) < 0.08f) {
+                ballVx = if (ballVx < 0f || offset < 0f) -0.08f else 0.08f
+            }
             ballVy = -abs(ballVy).coerceAtLeast(0.40f)
         }
         // ブロック (上部 0.06〜0.42 の帯)
@@ -167,7 +177,7 @@ class BreakoutView(context: Context) : View(context) {
             }
         }
         // 落とした
-        if (ballY - ballR > 1f) {
+        if (ballY - ballRy > 1f) {
             lives--
             if (lives <= 0) {
                 gameOver = true

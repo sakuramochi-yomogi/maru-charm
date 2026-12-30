@@ -936,12 +936,14 @@ class WakeWordListener(
                 } else {
                     parseVoskText(recognizer.partialResult, "partial")
                 }
-                if (heard.isNotEmpty() && heard != "[unk]") {
+                // 6.5: "[unk] [unk]" のような未知語だけの結果を
+                // 直近認識として残さない (正規化後に空なら捨てる)。
+                if (VoskWakeEngine.normalizeHeard(heard).isNotEmpty()) {
                     lastHeard = heard
                 }
                 val combined = listOf(accumulated, heard)
                     .filter { it.isNotBlank() }.joinToString(" ")
-                if (combined.isNotBlank() && combined != "[unk]") {
+                if (VoskWakeEngine.normalizeHeard(combined).isNotEmpty()) {
                     lastCombined = combined
                     CharmRuntime.setHeardText(combined)
                 }
@@ -1142,10 +1144,17 @@ object VoskWakeEngine {
         (COMMAND_WORDS + "[unk]")
             .joinToString(prefix = "[\"", separator = "\", \"", postfix = "\"]")
 
-    /** 5.8: プレビュー中のシャッター待ち専用文法。 */
+    /**
+     * 5.8: プレビュー中のシャッター待ち専用文法。
+     * 6.5: 単独の「はい」「切って」は入れない。LocalCommandParser
+     * 側では単独だと NONE になるのに、ここで即確定すると
+     * 「はいチーズ」「シャッター切って」の途中で誤確定して
+     * 撮影できずやり直しになるため。「チーズ」「シャッター」
+     * 「撮って」で十分拾える。
+     */
     val SHUTTER_WORDS = listOf(
-        "シャッター", "撮って", "撮る", "撮影", "はい", "チーズ",
-        "切って", "閉じて", "やめて", "戻る", "終わり",
+        "シャッター", "撮って", "撮る", "撮影", "チーズ",
+        "閉じて", "やめて", "戻る", "終わり",
     )
     val SHUTTER_GRAMMAR: String =
         (SHUTTER_WORDS + "[unk]")

@@ -14,15 +14,15 @@ import kotlin.math.min
 import kotlin.random.Random
 
 /**
- * 6.0: L字モード下半分のミニゲーム「さくらもちとオセロ」。
- * 子供=白、さくらもち=黒 (CPU、弱め)。合法手ヒント、石数、
+ * 6.0: L字モード下半分のミニゲーム「ミューズとオセロ」。
+ * 子供=白、ミューズ=黒 (CPU、弱め)。合法手ヒント、石数、
  * リセット、先手切替、待った (undo) 付き。通信は使わない。
  */
 class OthelloView(context: Context) : View(context) {
 
     companion object {
         const val EMPTY = 0
-        const val BLACK = 1 // さくらもち (CPU)
+        const val BLACK = 1 // ミューズ (CPU)
         const val WHITE = 2 // 子供
     }
 
@@ -117,6 +117,35 @@ class OthelloView(context: Context) : View(context) {
         gameOver = false
         notifyState()
         invalidate()
+        // 6.5: CPU先手で子供がまだ打っていない状態で「待った」を
+        // 押すと turn=BLACK に戻る。ここでCPUを再開しないと
+        // CPUが永遠に打たずタッチも効かなくなる。
+        if (turn == BLACK && !gameOver) maybeCpuMove()
+    }
+
+    /**
+     * 6.5: 画面復帰・再表示時の再開。アニメ中やCPU思考中に
+     * 裏へ回ると遅延コールバックが消え、手番が進まなくなる
+     * ことがあるため、アニメ中なら即確定して advance() し、
+     * CPUの番で止まっていたら maybeCpuMove() で再開する。
+     */
+    fun resumeIfNeeded() {
+        if (animating) {
+            handler.removeCallbacksAndMessages(null)
+            animFlips = emptyList(); animPlaced = -1; animColor = EMPTY
+            cpuThinking = false
+            invalidate()
+            advance()
+            return
+        }
+        if (!gameOver && turn == BLACK && !cpuThinking) {
+            maybeCpuMove()
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        resumeIfNeeded()
     }
 
     // 6.2: 与えられた領域 (L字の下半分) いっぱいに広がり、
@@ -352,17 +381,17 @@ class OthelloView(context: Context) : View(context) {
         val text = when {
             gameOver -> when {
                 white > black -> "おわり! 白 $white - 黒 $black で きみの勝ち!"
-                black > white -> "おわり! 白 $white - 黒 $black で さくらもちの勝ち!"
+                black > white -> "おわり! 白 $white - 黒 $black で ミューズの勝ち!"
                 else -> "おわり! 白 $white - 黒 $black で 引き分け!"
             }
-            passed == BLACK -> "さくらもちは置けないからパスだよ。白 $white - 黒 $black / きみの番"
-            passed == WHITE -> "きみは置けないからパスだよ。白 $white - 黒 $black / さくらもちの番"
+            passed == BLACK -> "ミューズは置けないからパスだよ。白 $white - 黒 $black / きみの番"
+            passed == WHITE -> "きみは置けないからパスだよ。白 $white - 黒 $black / ミューズの番"
             cpuThinking || turn == BLACK ->
-                "白(きみ) $white - 黒(さくらもち) $black / さくらもちが考えてるよ…"
-            else -> "白(きみ) $white - 黒(さくらもち) $black / きみの番だよ"
+                "白(きみ) $white - 黒(ミューズ) $black / ミューズが考えてるよ…"
+            else -> "白(きみ) $white - 黒(ミューズ) $black / きみの番だよ"
         }
         val lastText = if (lastMove >= 0) {
-            val who = if (lastMoveBy == WHITE) "きみ" else "さくらもち"
+            val who = if (lastMoveBy == WHITE) "きみ" else "ミューズ"
             "直近: $who が ${coord(lastMove)} に置いたよ / "
         } else ""
         onStateChanged?.invoke(lastText + text)
@@ -386,16 +415,16 @@ class OthelloView(context: Context) : View(context) {
         val turnText = when {
             gameOver -> "終局"
             turn == WHITE -> "子供(白)の番"
-            else -> "さくらもち(黒/CPU)の番"
+            else -> "ミューズ(黒/CPU)の番"
         }
         val lastText = if (lastMove >= 0)
-            "${if (lastMoveBy == WHITE) "子供(白)" else "さくらもち(黒)"} ${coord(lastMove)}"
+            "${if (lastMoveBy == WHITE) "子供(白)" else "ミューズ(黒)"} ${coord(lastMove)}"
         else "なし"
         val legal = if (gameOver) "なし"
         else legalMoves(turn).joinToString(",") { coord(it) }
             .ifEmpty { "なし(パス)" }
-        return "オセロ盤面 (●=黒さくらもち ○=白子供 ・=空き、列a-h/行1-8)\n" +
-            rows + "\n石数: 白(子供)=$white 黒(さくらもち)=$black" +
+        return "オセロ盤面 (●=黒ミューズ ○=白子供 ・=空き、列a-h/行1-8)\n" +
+            rows + "\n石数: 白(子供)=$white 黒(ミューズ)=$black" +
             "\n手番: $turnText / 直近手: $lastText / 合法手: $legal"
     }
 
