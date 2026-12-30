@@ -166,7 +166,59 @@ object CharmRuntime {
      * 写真送信が NOT_SENT / REFUSED になっていた (1.4で修正)。
      * 旧形式のIDではチャットが作られていないので、新しいUUIDに作り直してよい。
      */
+    /** 6.1: チャット選択。基本は「いつものチャット」(従来の専用ID)。
+     *  L字の一覧から名前付きサブチャット枠を選ぶと、通話・写真質問・
+     *  字幕購読の宛先がその枠のUUIDへ切り替わる。枠は端末内に保存。 */
+    fun chatChoices(context: Context): List<Pair<String, String>> {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val slots = prefs.getString(KEY_CHAT_SLOTS, "").orEmpty()
+            .lines().mapNotNull { line ->
+                val parts = line.split("\t")
+                if (parts.size == 2 && parts[0].isNotBlank()) parts[0] to parts[1]
+                else null
+            }
+        return listOf("いつものチャット" to defaultChatSessionId(context)) + slots
+    }
+
+    fun activeChatLabel(context: Context): String {
+        val id = chatSessionId(context)
+        return chatChoices(context).firstOrNull { it.second == id }?.first
+            ?: "いつものチャット"
+    }
+
+    fun selectChat(context: Context, id: String) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString(KEY_CHAT_ACTIVE, id).apply()
+        notifyListeners()
+    }
+
+    fun createSubChat(context: Context): String {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val existing = chatChoices(context)
+        val label = "サブチャット${existing.size}"
+        val id = java.util.UUID.randomUUID().toString()
+        val slots = existing.drop(1) + (label to id)
+        prefs.edit()
+            .putString(KEY_CHAT_SLOTS,
+                slots.joinToString("\n") { "${it.first}\t${it.second}" })
+            .putString(KEY_CHAT_ACTIVE, id)
+            .apply()
+        notifyListeners()
+        return label
+    }
+
     fun chatSessionId(context: Context): String {
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val active = prefs.getString(KEY_CHAT_ACTIVE, null)
+        if (!active.isNullOrBlank() &&
+            chatChoices(context).any { it.second == active }) return active
+        return defaultChatSessionId(context)
+    }
+
+    private fun defaultChatSessionId(context: Context): String {
         val file = File(context.noBackupFilesDir, "chat-session-id.txt")
         val existing = runCatching { file.readText().trim() }.getOrNull()
         if (!existing.isNullOrBlank() &&
@@ -186,6 +238,23 @@ object CharmRuntime {
 
     fun setTorch(on: Boolean?, status: String) {
         torchOn = on; torchStatus = status
+        notifyListeners()
+    }
+
+    // --- L字オセロ (6.0 game.state) ---
+    /** 盤面の詳細 (石配置・石数・直近手・合法手)。Muse側が
+     *  game.state コマンドで読んで盤面を理解できるようにする。 */
+    @Volatile var othelloState: String = "オセロはまだ始まってないよ"; private set
+    @Volatile var othelloPlaying: Boolean = false; private set
+    /** 6.1: 直近手・石数・手番の短い要約 (字幕/ステータス表示用)。 */
+    @Volatile var othelloSummary: String = ""; private set
+    @Volatile var othelloUpdatedAtMs: Long = 0L; private set
+
+    fun setOthelloState(state: String, playing: Boolean, summary: String = "") {
+        othelloState = state
+        othelloPlaying = playing
+        if (summary.isNotBlank()) othelloSummary = summary
+        othelloUpdatedAtMs = System.currentTimeMillis()
         notifyListeners()
     }
 
@@ -528,6 +597,13 @@ object CharmRuntime {
     fun setLocalStatus(value: String) { localStatus = value; notifyListeners() }
     fun setLocalDiag(value: String) { localDiag = value }
 
+    /** 5.9: シャッター待ちが実際に動いているかの画面表示用診断。 */
+    @Volatile var shutterDiag: String = ""; private set
+
+    fun setShutterDiag(value: String) {
+        if (shutterDiag != value) { shutterDiag = value; notifyListeners() }
+    }
+
     /**
      * ローカル保存カメラのセッション中か (プレビュー表示中)。
      * Hey Muse リスナーを止めてマイク競合を避ける。丸画面が
@@ -828,7 +904,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "5.7",
+            version = "6.1",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
@@ -850,7 +926,17 @@ object CharmRuntime {
                 "なお接続できていないときは、端末内のローカル音声コマンドでも" +
                 "ライトとカメラを操作できるようになっています。" +
                 "本体をL字 (約90度) で置くと、メイン画面の上半分にも" +
-                "丸型のアバターが表示されます (L字スタンドモード)。",
+                "丸型のアバターが表示されます (L字スタンドモード)。" +
+                "L字の下半分では子供とオセロで遊べます (子供=白、" +
+                "さくらもち=黒の弱めCPU)。通話しながらでも盤を触れます。" +
+                "【重要】オセロ・盤面・石の数・手番・直近手・合法手・" +
+                "勝敗について話すときは、推測で答えず、必ずその都度" +
+                " game.state コマンドを呼んで最新の盤面を読んでから" +
+                "答えてください。盤は端末側のCPUが自動で打つため、" +
+                "会話の文脈だけでは盤面は分かりません。子供が一手打つ" +
+                "たびに盤面は変わるので、前に読んだ盤面を使い回さない" +
+                "でください。子供に声をかけるときは、game.state の" +
+                "要約 (直近手・石数・手番) をもとに話してください。",
         )
     }
 
@@ -929,4 +1015,6 @@ object CharmRuntime {
     private const val KEY_PET_TOUCH_ENABLED = "avatar_pet_touch_enabled"
     private const val KEY_LOCAL_VOICE_ENABLED = "local_voice_commands_enabled"
     private const val KEY_L_STAND_ENABLED = "l_stand_mode_enabled"
+    private const val KEY_CHAT_ACTIVE = "chat_active_id"
+    private const val KEY_CHAT_SLOTS = "chat_slots"
 }

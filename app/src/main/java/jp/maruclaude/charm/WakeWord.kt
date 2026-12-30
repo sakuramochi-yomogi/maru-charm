@@ -122,6 +122,11 @@ class WakeWordListener(
     @Volatile private var commandJobGeneration: Long = -1
     // 5.5: シャッター待ちでは合図音を鳴らさない (繰り返し聞くため)
     @Volatile private var commandQuiet: Boolean = false
+    // 5.8: 聞き取り上限。シャッター待ちは長く聞き続けて、
+    // 開き直しの隙間 (マイク解放待ち等) で声を落とさない。
+    @Volatile private var commandListenMs: Long = COMMAND_LISTEN_MS
+    // 5.8: 通常コマンドとシャッター待ちで文法・判定を完全分離する
+    @Volatile private var commandShutter: Boolean = false
     // 開き直しの世代。古いループの後始末が新しい聞き取り状態を
     // 上書きしないようにする。
     @Volatile private var generation: Long = 0
@@ -135,10 +140,14 @@ class WakeWordListener(
     @Synchronized
     fun startLocalCommandListening(
         quiet: Boolean = false,
+        listenMs: Long = COMMAND_LISTEN_MS,
+        shutter: Boolean = false,
         callback: (String?, Boolean) -> Unit,
     ) {
         commandCallback = callback
         commandQuiet = quiet
+        commandListenMs = listenMs
+        commandShutter = shutter
         commandGeneration++
         methodInUse = -1
         refresh()
@@ -376,7 +385,7 @@ class WakeWordListener(
                 if (!shouldListen()) break
                 // 非ブロッキング読み取り: 画面OFFで読み取りが止まっても
                 // 条件判定と停止が効くようにする
-                val read = record.read(
+                val read = record!!.read(
                     buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
                 if (read < 0) {
                     readErrors++
@@ -613,7 +622,7 @@ class WakeWordListener(
             var readErrors = 0
             while (scope.isActive && job?.isActive == true) {
                 if (!shouldListen()) break
-                val read = record.read(
+                val read = record!!.read(
                     buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
                 if (read < 0) {
                     readErrors++
@@ -762,8 +771,13 @@ class WakeWordListener(
             finish(null, voskOk = false)
             return
         }
+        val shutterMode = commandShutter
         val recognizer = runCatching {
-            Recognizer(model, SAMPLE_RATE.toFloat(), VoskWakeEngine.COMMAND_GRAMMAR)
+            Recognizer(
+                model, SAMPLE_RATE.toFloat(),
+                if (shutterMode) VoskWakeEngine.SHUTTER_GRAMMAR
+                else VoskWakeEngine.COMMAND_GRAMMAR,
+            )
         }.getOrNull()
         if (recognizer == null) {
             finish(null, voskOk = false)
@@ -779,7 +793,7 @@ class WakeWordListener(
         var resultText: String? = null
         var voskOk = true
         try {
-            runCatching { wakeLock?.acquire(COMMAND_LISTEN_MS + 5_000) }
+            runCatching { wakeLock?.acquire(commandListenMs + 5_000) }
             // 5.7: 直前の聞き取り (呼びかけ/前回コマンド) の
             // AudioRecord 解放を待ってから開く。すぐ開くと無音化/
             // 開けないことがあり、コマンドが拾えなかった。
@@ -804,17 +818,32 @@ class WakeWordListener(
                 return
             }
             if (gen == generation) CharmRuntime.setWakeListening(true)
+            if (shutterMode) {
+                CharmRuntime.setShutterDiag("● シャッター待ち中…「シャッター」と言ってね")
+            }
             // 聞き取り開始の合図。呼びかけの直後に言い始めた言葉は
             // 拾い損ねることがあるので、この音のあとに言ってもらう。
             if (!commandQuiet) EarconPlayer.playReadyChime()
             val buffer = ShortArray(CHUNK_FRAMES)
-            val deadlineMs = SystemClock.elapsedRealtime() + COMMAND_LISTEN_MS
+            val deadlineMs = SystemClock.elapsedRealtime() + commandListenMs
             var lastHeard = ""
+            // 5.8: 発話の区切り (endpoint) で確定した断片を積み上げる。
+            // 従来は区切りが来た時点で聞き取りを終えていたため、
+            // 「ライト」と「付けて」の間に区切りが入ると「ライト」
+            // だけで判定に回り、ライトが反応しなかった。
+            var accumulated = ""
+            var lastCombined = ""
+            // 5.8: シャッター待ち中のマイク入力ピーク診断と、
+            // ピーク0が続いた場合の音源切り替え保険用
+            var peakRecent = 0
+            var lastPeakDiagAtMs = 0L
+            var lastNonZeroAtMs = SystemClock.elapsedRealtime()
+            var retriedVoiceRecognition = false
             while (scope.isActive && job?.isActive == true &&
                 commandCallback != null &&
                 SystemClock.elapsedRealtime() < deadlineMs
             ) {
-                val read = record.read(
+                val read = record!!.read(
                     buffer, 0, buffer.size, AudioRecord.READ_NON_BLOCKING)
                 if (read < 0) {
                     delay(50)
@@ -822,6 +851,83 @@ class WakeWordListener(
                 }
                 if (read == 0) {
                     delay(10)
+                    continue
+                }
+                var peak = 0
+                for (i in 0 until read) {
+                    val v = kotlin.math.abs(buffer[i].toInt())
+                    if (v > peak) peak = v
+                }
+                if (peak > peakRecent) peakRecent = peak
+                val nowMs = SystemClock.elapsedRealtime()
+                if (peak > 0) lastNonZeroAtMs = nowMs
+                if (shutterMode && nowMs - lastPeakDiagAtMs > 2_000) {
+                    lastPeakDiagAtMs = nowMs
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=シャッター待ち / 聞き取り中" +
+                            " / 入力ピーク=$peakRecent" +
+                            " / 認識=「${lastCombined.ifBlank { "なし" }}」" +
+                            " / 音源=$audioSourceName")
+                    // 5.9: 丸画面にも小さく出す (動いているか一目で分かる)
+                    CharmRuntime.setShutterDiag(
+                        "● シャッター待ち中 ピーク=$peakRecent" +
+                            " 認識=「${lastCombined.ifBlank { "なし" }}」")
+                    peakRecent = 0
+                }
+                if (shutterMode && !retriedVoiceRecognition &&
+                    nowMs - lastNonZeroAtMs > 4_000
+                ) {
+                    // 5.8: ピーク0が続く = マイクが無音化されている疑い。
+                    // 音声認識用音源 (VOICE_RECOGNITION) で開き直す保険。
+                    retriedVoiceRecognition = true
+                    CharmRuntime.noteWakeEvent(
+                        "シャッター待ちで入力ピーク0が続いたので" +
+                            "VOICE_RECOGNITIONで開き直す")
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=シャッター待ち / 入力ピーク=0が継続" +
+                            " / VOICE_RECOGNITIONで開き直す")
+                    audioEffects.forEach { runCatching { it.release() } }
+                    audioEffects = emptyList()
+                    runCatching { record?.stop() }
+                    runCatching { record?.release() }
+                    delay(250)
+                    if (gen != generation) return
+                    record = openRecord(
+                        forceSource =
+                            MediaRecorder.AudioSource.VOICE_RECOGNITION)
+                    if (record == null ||
+                        record!!.state != AudioRecord.STATE_INITIALIZED
+                    ) {
+                        voskOk = false
+                        return
+                    }
+                    val retrySessionId = record!!.audioSessionId
+                    val retryAgc = runCatching {
+                        AutomaticGainControl.create(retrySessionId)
+                    }.getOrNull()
+                    audioEffects = listOfNotNull(
+                        runCatching {
+                            AcousticEchoCanceler.create(retrySessionId)
+                        }.getOrNull(),
+                        runCatching {
+                            NoiseSuppressor.create(retrySessionId)
+                        }.getOrNull(),
+                        retryAgc,
+                    )
+                    audioEffects.forEach {
+                        runCatching { it.enabled = it === retryAgc }
+                    }
+                    record!!.startRecording()
+                    if (record!!.recordingState !=
+                        AudioRecord.RECORDSTATE_RECORDING
+                    ) {
+                        voskOk = false
+                        return
+                    }
+                    runCatching { recognizer.reset() }
+                    accumulated = ""
+                    lastCombined = ""
+                    lastNonZeroAtMs = SystemClock.elapsedRealtime()
                     continue
                 }
                 val endpoint = recognizer.acceptWaveForm(buffer, read)
@@ -832,22 +938,44 @@ class WakeWordListener(
                 }
                 if (heard.isNotEmpty() && heard != "[unk]") {
                     lastHeard = heard
-                    CharmRuntime.setHeardText(heard)
+                }
+                val combined = listOf(accumulated, heard)
+                    .filter { it.isNotBlank() }.joinToString(" ")
+                if (combined.isNotBlank() && combined != "[unk]") {
+                    lastCombined = combined
+                    CharmRuntime.setHeardText(combined)
                 }
                 when {
-                    VoskWakeEngine.isCommandPhrase(heard) -> {
-                        resultText = heard
+                    (if (shutterMode) {
+                        VoskWakeEngine.isShutterPhrase(combined)
+                    } else {
+                        VoskWakeEngine.isCommandPhrase(combined)
+                    }) -> {
+                        resultText = combined
                         break
                     }
-                    endpoint && lastHeard.isNotEmpty() -> {
-                        // 「カメラ」「写真」だけでも区切りで確定する
-                        resultText = lastHeard
-                        break
+                    endpoint -> {
+                        // 区切りで確定した断片を積み上げて聞き続ける。
+                        // 「カメラ」「写真」単体だけは従来どおり
+                        // 区切りで確定する (カメラ起動成功経路を守る)。
+                        val segment = VoskWakeEngine.normalizeHeard(heard)
+                        if (segment.isNotEmpty()) {
+                            accumulated = listOf(accumulated, segment)
+                                .filter { it.isNotBlank() }.joinToString(" ")
+                        }
+                        if (!shutterMode &&
+                            (accumulated == "カメラ" || accumulated == "写真")
+                        ) {
+                            resultText = accumulated
+                            break
+                        }
+                        runCatching { recognizer.reset() }
                     }
-                    endpoint -> runCatching { recognizer.reset() }
                 }
             }
-            if (resultText == null && lastHeard.isNotEmpty()) {
+            if (resultText == null && lastCombined.isNotEmpty()) {
+                resultText = lastCombined
+            } else if (resultText == null && lastHeard.isNotEmpty()) {
                 resultText = lastHeard
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
@@ -859,6 +987,7 @@ class WakeWordListener(
             voskOk = false
         } finally {
             if (gen == generation) CharmRuntime.setWakeListening(false)
+            if (shutterMode) CharmRuntime.setShutterDiag("")
             audioEffects.forEach { runCatching { it.release() } }
             runCatching { record?.stop() }
             runCatching { record?.release() }
@@ -880,10 +1009,21 @@ class WakeWordListener(
      * 戻した。設定で固定にも切り替えられる。
      * 形式は検出器の期待どおり 16kHz / モノラル / PCM16。
      */
-    private fun openRecord(): AudioRecord? {
+    private fun openRecord(forceSource: Int? = null): AudioRecord? {
         val minBuffer = AudioRecord.getMinBufferSize(
             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val sources = when (CharmRuntime.wakeMicSource(context)) {
+        val sources = if (forceSource != null) {
+            listOf(
+                forceSource to
+                    if (forceSource ==
+                        MediaRecorder.AudioSource.VOICE_RECOGNITION
+                    ) {
+                        "VOICE_RECOGNITION"
+                    } else {
+                        "MIC"
+                    },
+            )
+        } else when (CharmRuntime.wakeMicSource(context)) {
             2 -> listOf(
                 MediaRecorder.AudioSource.VOICE_RECOGNITION to "VOICE_RECOGNITION",
                 MediaRecorder.AudioSource.MIC to "MIC")
@@ -983,16 +1123,32 @@ object VoskWakeEngine {
      * 判定自体は LocalCommandParser が行うので、ここは聞き取りの
      * 候補を絞るだけ。
      */
-    val COMMAND_PHRASES = listOf(
-        "ライト つけて", "ライト 付けて", "ライト 消して",
-        "ライト 点灯", "ライト 消灯",
-        "電気 つけて", "電気 消して",
-        "カメラ 起動", "カメラ",
-        "写真 撮って", "写真", "シャッター", "撮って",
-        "閉じて", "やめて",
+    // 5.8: 決まった言い方 (フレーズ) ではなく単語単位で聞く。
+    // フレーズ限定だと「ライト」と「付けて」の間に区切りや [unk] が
+    // 入っただけで候補から外れ、ライト/シャッターが反応しなかった
+    // (実機5.7機内モード)。単語単位なら語順の揺れや [unk] 混じり
+    // でも単語が拾え、判定は LocalCommandParser が吸収する。
+    // 単語はすべてモデルの辞書 (words.txt) にあることを確認済み。
+    // 5.8: 通常コマンドとシャッター待ちの文法を完全分離する。
+    // 通常側に「シャッター」「撮って」「閉じて」「やめて」を入れると、
+    // プレビュー前の言葉やノイズで誤確定したり、逆に候補が多すぎて
+    // 本命の単語が拾えなくなったりするため。
+    val COMMAND_WORDS = listOf(
+        "ライト", "電気", "つけて", "付けて", "消して", "けして",
+        "点灯", "消灯", "オン", "オフ",
+        "カメラ", "起動", "写真",
     )
     val COMMAND_GRAMMAR: String =
-        (COMMAND_PHRASES + "[unk]")
+        (COMMAND_WORDS + "[unk]")
+            .joinToString(prefix = "[\"", separator = "\", \"", postfix = "\"]")
+
+    /** 5.8: プレビュー中のシャッター待ち専用文法。 */
+    val SHUTTER_WORDS = listOf(
+        "シャッター", "撮って", "撮る", "撮影", "はい", "チーズ",
+        "切って", "閉じて", "やめて", "戻る", "終わり",
+    )
+    val SHUTTER_GRAMMAR: String =
+        (SHUTTER_WORDS + "[unk]")
             .joinToString(prefix = "[\"", separator = "\", \"", postfix = "\"]")
 
     /**
@@ -1001,7 +1157,7 @@ object VoskWakeEngine {
      * ノイズや前の語へ [unk] をくっつけて返すことがあり、そのまま
      * 完全一致で比べると即確定できず反応しづらくなるため。
      */
-    private fun normalizeHeard(heard: String): String =
+    fun normalizeHeard(heard: String): String =
         heard.replace(Regex("[\\s　]+"), " ").trim()
             .split(" ")
             .filter { it.isNotEmpty() && it != "[unk]" }
@@ -1014,13 +1170,28 @@ object VoskWakeEngine {
      * ([unk] は正規化で落とすので "[unk] シャッター" でも確定する)。
      */
     fun isCommandPhrase(heard: String): Boolean {
-        val normalized = normalizeHeard(heard)
-        if (normalized.isEmpty()) return false
-        val immediate = COMMAND_PHRASES.filter { it.contains(" ") } +
-            listOf("シャッター", "撮って", "閉じて", "やめて")
-        return immediate.any {
-            normalized == it || normalized.endsWith(" $it")
+        val tokens = normalizeHeard(heard).split(" ")
+            .filter { it.isNotEmpty() }.toSet()
+        if (tokens.isEmpty()) return false
+        val light = "ライト" in tokens || "電気" in tokens
+        val lightVerb = tokens.any {
+            it in setOf(
+                "つけて", "付けて", "消して", "けして",
+                "点灯", "消灯", "オン", "オフ",
+            )
         }
+        if (light && lightVerb) return true
+        if ("カメラ" in tokens && "起動" in tokens) return true
+        // 「カメラ」「写真」単体は確定せず続きを待つ
+        // (区切りが来たら聞き取り側が確定する)
+        return false
+    }
+
+    /** 5.8: シャッター待ち専用の即確定判定 (通常コマンドとは分離)。 */
+    fun isShutterPhrase(heard: String): Boolean {
+        val tokens = normalizeHeard(heard).split(" ")
+            .filter { it.isNotEmpty() }.toSet()
+        return tokens.any { it in SHUTTER_WORDS }
     }
 
     /** 認識結果が呼びかけか (空白の揺れと [unk] を吸収して比べる)。 */

@@ -262,12 +262,19 @@ class LinkForegroundService : Service() {
         wakeListener.startLocalCommandListening { text, voskOk ->
             if (!voskOk) {
                 startLocalCommandListeningFallback()
-            } else if (text.isNullOrBlank() && attempt == 0 &&
+            } else if ((text.isNullOrBlank() ||
+                    LocalCommandParser.parse(text) == LocalCommand.NONE) &&
+                attempt == 0 &&
                 CharmRuntime.connState != CharmRuntime.ConnState.CONNECTED &&
                 !CharmRuntime.inCall
             ) {
-                // 呼びかけ直後に言い始めた言葉を拾い損ねた可能性があるので、
-                // 合図の音を出してもう一度だけ聞く
+                // 5.8: 聞き取れなかった場合だけでなく、言葉は拾えたが
+                // コマンド判定できなかった場合 (「ライト」だけ等) も、
+                // 合図の音を出してもう一度だけ聞く。従来は判定でき
+                // なかった時点で通話待ちへ回り、ライトが反応しなかった。
+                CharmRuntime.setLocalDiag(
+                    "コマンド=なし / 理由=判定できなかったので聞き直す" +
+                        " / 聞き取り=「${text ?: "なし"}」")
                 CharmRuntime.setHeardText("")
                 startLocalCommandListening(attempt = 1)
             } else {
@@ -322,6 +329,9 @@ class LinkForegroundService : Service() {
             ?: LocalCommand.NONE
         val recognizerKind =
             if (onDevice) "端末内認識(Vosk)" else "通常認識(オフライン優先)"
+        // 5.8: 認識結果と判定を診断に残す (単語限定の聞き取りなので
+        // 出るのはコマンド語と [unk] だけ。会話本文は入らない)
+        val heardDiag = " / 聞き取り=「${text ?: "なし"}」判定=$command"
         CharmRuntime.setLocalActive(false)
         // 3.5: ローカルコマンド完了後は聞き取り中テキストを残さない
         CharmRuntime.setHeardText("")
@@ -338,7 +348,7 @@ class LinkForegroundService : Service() {
                     CharmRuntime.setNotice(message)
                     CharmRuntime.setLocalDiag(
                         "コマンド=${if (on) "ライト点灯" else "ライト消灯"}" +
-                            " / 結果=成功 / 認識=$recognizerKind")
+                            " / 結果=成功 / 認識=$recognizerKind" + heardDiag)
                 } else {
                     val reason = result.exceptionOrNull()?.message
                         ?: "ライトを操作できなかったよ"
@@ -346,7 +356,7 @@ class LinkForegroundService : Service() {
                     CharmRuntime.setNotice(reason)
                     CharmRuntime.setLocalDiag(
                         "コマンド=${if (on) "ライト点灯" else "ライト消灯"}" +
-                            " / 結果=失敗 / 認識=$recognizerKind")
+                            " / 結果=失敗 / 認識=$recognizerKind" + heardDiag)
                 }
                 // 3.5: ライト操作で完結し通常通話へ進まないため、
                 // Hey Muse 検出時に取った wakeLock を即解放する
@@ -368,7 +378,7 @@ class LinkForegroundService : Service() {
                 CharmRuntime.setLocalDiag(
                     "コマンド=${if (action == "photo") "写真撮影" else "カメラ起動"}" +
                         " / 結果=${if (forLStand) "L字画面" else "丸画面"}へ依頼" +
-                        " / 認識=$recognizerKind")
+                        " / 認識=$recognizerKind" + heardDiag)
                 CharmRuntime.requestLocalCamera(action)
                 // 4.5: L字表示中は LStandAvatarView が受け取るので
                 // 丸画面 (displayId=2) は起動しない。
@@ -407,7 +417,7 @@ class LinkForegroundService : Service() {
                 CharmRuntime.setLocalStatus(
                     "ローカル音声: $reason。接続できたら通話を始めるね")
                 CharmRuntime.setLocalDiag(
-                    "コマンド=なし / 理由=$reason / 認識=$recognizerKind")
+                    "コマンド=なし / 理由=$reason / 認識=$recognizerKind" + heardDiag)
                 startWakeCall()
             }
         }
@@ -1250,7 +1260,12 @@ class LinkForegroundService : Service() {
         ): Boolean {
             val service = instance ?: return false
             if (CharmRuntime.inCall) return false
-            service.wakeListener.startLocalCommandListening(quiet = true, callback = callback)
+            // 5.8: シャッター待ちは最大90秒、再起動なしの連続1ループで
+            // 聞き続ける (9秒ごとの開き直しの隙間で声を落とさない)。
+            // 文法・判定もシャッター専用に分離する。
+            service.wakeListener.startLocalCommandListening(
+                quiet = true, listenMs = 90_000L, shutter = true,
+                callback = callback)
             return true
         }
 

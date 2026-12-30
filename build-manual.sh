@@ -35,7 +35,7 @@ sed "s|<manifest |<manifest package=\"$PKG\" |" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   --min-sdk-version 33 --target-sdk-version 35 \
-  --version-code 57 --version-name 5.7 \
+  --version-code 61 --version-name 6.1 \
   "$WORK/res.zip"
 
 echo "[3/7] AAR展開 (core + media-rtc + vosk + jna)"

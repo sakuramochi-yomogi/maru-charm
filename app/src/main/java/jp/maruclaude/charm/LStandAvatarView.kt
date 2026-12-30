@@ -1305,14 +1305,23 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
                 LocalCommand.SHUTTER -> {
                     CharmRuntime.setLocalDiag(
                         "コマンド=シャッター / 結果=L字画面で撮影" +
-                            " / 認識=端末内認識(Vosk)")
+                            " / 認識=端末内認識(Vosk)" +
+                            " / 聞き取り=「${text ?: "なし"}」判定=$command")
                     capturePhoto()
                 }
                 LocalCommand.CLOSE -> {
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=閉じる / 結果=L字カメラを閉じた" +
+                            " / 聞き取り=「${text ?: "なし"}」判定=$command")
                     CharmRuntime.setLocalStatus("ローカル音声: カメラを閉じたよ")
                     closeCameraMode()
                 }
-                else -> mainHandler.postDelayed({ startShutterListening() }, 300)
+                else -> {
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=シャッター待ち / 理由=判定できなかった" +
+                            " / 聞き取り=「${text ?: "なし(時間切れ)"}」判定=$command")
+                    mainHandler.postDelayed({ startShutterListening() }, 100)
+                }
             }
         }
         if (started) shutterListening = true

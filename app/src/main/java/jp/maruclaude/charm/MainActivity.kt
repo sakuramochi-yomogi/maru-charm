@@ -134,14 +134,42 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         }
 
+        // 6.1: Astryxの考え方 (カード/ボタン/余白) をネイティブへ翻訳。
+        // 説明の羅列をやめ、見出しはカード、長い説明はタップで開く。
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(48, 48, 48, 48)
+            setPadding(40, 48, 40, 160)
+            setBackgroundColor(Color.rgb(247, 243, 236))
         }
         fun label(text: String, size: Float = 16f) = TextView(this).apply {
             this.text = text
             textSize = size
-            setPadding(0, 24, 0, 8)
+            setTextColor(Color.rgb(43, 38, 32))
+            when {
+                size >= 22f -> setPadding(8, 16, 8, 4)
+                size >= 18f -> {
+                    // セクション見出し = カードの頭
+                    setPadding(36, 28, 36, 12)
+                    background = android.graphics.drawable.GradientDrawable().apply {
+                        setColor(Color.WHITE)
+                        cornerRadius = 36f
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { setMargins(0, 36, 0, 12) }
+                }
+                text.length > 90 && !text.startsWith("テスト表示") -> {
+                    // 長い説明は畳んでおき、タップで開く
+                    setPadding(36, 8, 36, 8)
+                    maxLines = 2
+                    ellipsize = android.text.TextUtils.TruncateAt.END
+                    setOnClickListener {
+                        maxLines = if (maxLines == 2) Int.MAX_VALUE else 2
+                    }
+                }
+                else -> setPadding(36, 12, 36, 8)
+            }
         }
         fun field(hint: String, password: Boolean = false) = EditText(this).apply {
             this.hint = hint
@@ -157,22 +185,26 @@ class MainActivity : Activity() {
         }
         fun button(text: String, action: () -> Unit) = Button(this).apply {
             this.text = text
+            textSize = 16f
+            minHeight = 132
+            setTextColor(Color.rgb(43, 38, 32))
+            background = android.graphics.drawable.GradientDrawable().apply {
+                setColor(Color.rgb(232, 240, 220))
+                cornerRadius = 999f
+                setStroke(2, Color.rgb(150, 170, 130))
+            }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(12, 10, 12, 10) }
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 5.7", 24f))
-        root.addView(
-            label(
-                "Libero Flipの丸画面に自分のMuseアバターを表示して、タップで音声/動画通話、音量下長押しでカメラ質問ができる試作だよ。音量の短押しは通常の音量調整だよ。" +
-                    "通話中に「ライト付けて」と言うとスマホのライトも点けられるよ。" +
-                    "接続できてないときは Hey Muse のあと端末の中で聞き取って、" +
-                    "ライトやカメラをローカルで操作できるよ。" +
-                    "本体を傾けるとアバターがその方向へ走って、強く振ると転ぶよ。" +
-                    "本体をL字 (約90度) で置くと、メイン画面の上半分に丸型チャームが出るよ。" +
-                    "まるガジェットとは別アプリだから、並べて使えるよ。",
-                14f,
-            )
-        )
+        root.addView(label("まるチャーム 6.1", 24f))
+        root.addView(label(
+            "丸画面とL字で、さくらもちと話したり遊んだりできるよ。説明はタップで開くよ。",
+            14f,
+        ))
         statusView = label("状態: ${CharmRuntime.status}", 16f)
         root.addView(statusView)
         avatarView = label(CharmRuntime.avatarStatus, 14f)
@@ -734,7 +766,7 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 5.7" +
+                appendLine("まるチャーム診断 6.1" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
                     // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
@@ -1089,10 +1121,95 @@ class MainActivity : Activity() {
             avatar.capturePhoto()
         }.apply { visibility = View.GONE }
 
+        // 6.0: L字下半分のミニゲーム「さくらもちとオセロ」。
+        // 通話中でも盤を触れる。盤は下半分の独立Viewでタッチを
+        // 消費するので、上半分アバターのタップ (通話開始/終了・
+        // 割り込み) には届かず、盤操作で通話が誤発火しない。
+        val othello = OthelloView(this)
+        val othelloStatus = TextView(this).apply {
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 6, 0, 6)
+        }
+        othello.onStateChanged = { text ->
+            runOnUiThread { othelloStatus.text = text }
+        }
+        othello.reset(childFirst = true)
+        var othelloOpen = false
+        val othelloPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            visibility = View.GONE
+            addView(othelloStatus)
+            addView(othello, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 1f,
+            ).apply { gravity = android.view.Gravity.CENTER_HORIZONTAL })
+        }
+        val othelloToggle = bigButton("ミニゲーム：オセロ") { }
+        val othelloReset = bigButton("はじめから") {
+            othello.reset(othello.isChildFirst())
+        }
+        val othelloFirst = bigButton("先手: きみ") {
+            val next = !othello.isChildFirst()
+            othello.reset(next)
+        }
+        val othelloUndo = bigButton("待った") { othello.undo() }
+        val othelloControls = row(othelloReset, othelloFirst, othelloUndo).apply {
+            visibility = View.GONE
+        }
+        // 先手表示は状態文言と合わせて更新する
+        val baseStateChanged = othello.onStateChanged
+        othello.onStateChanged = { text ->
+            baseStateChanged?.invoke(text)
+            runOnUiThread {
+                othelloFirst.text =
+                    if (othello.isChildFirst()) "先手: きみ" else "先手: さくらもち"
+            }
+        }
+        othello.reset(childFirst = true)
+
+        // 6.1: チャット選択 (基本はいつものチャット、L字で一覧から選べる)
+        val chatStatus = TextView(this).apply {
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 6, 0, 6)
+        }
+        val chatPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        fun refreshChatPanel() {
+            chatStatus.text = "チャット: ${CharmRuntime.activeChatLabel(this)}"
+            chatPanel.removeAllViews()
+            CharmRuntime.chatChoices(this).forEach { (name, id) ->
+                chatPanel.addView(row(bigButton(
+                    if (name == CharmRuntime.activeChatLabel(this))
+                        "● $name" else name) {
+                    CharmRuntime.selectChat(this, id)
+                    refreshChatPanel()
+                    toast("「$name」にしたよ。次の通話からこのチャットだよ")
+                }))
+            }
+            chatPanel.addView(row(bigButton("＋ 新しいサブチャット") {
+                val name = CharmRuntime.createSubChat(this)
+                refreshChatPanel()
+                toast("「$name」を作って選んだよ")
+            }))
+        }
+        var chatOpen = false
+        val chatToggle = bigButton("チャットを選ぶ") { }
+        refreshChatPanel()
+
+        val callRow = row(lCallButton!!, lTorchButton!!)
+        val cameraRow = row(lCameraButton!!, closeButton)
+        val gameRow = row(othelloToggle, chatToggle)
         val lower = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
-            setPadding(36, 24, 36, 36)
+            // 6.1: 3ボタン方式の下部ナビ (戻る等) と被らない余白
+            setPadding(36, 24, 36, 150)
             lStandStatusLabel = TextView(this@MainActivity).apply {
                 textSize = 16f
                 setTextColor(Color.WHITE)
@@ -1100,23 +1217,59 @@ class MainActivity : Activity() {
                 setPadding(0, 8, 0, 16)
             }
             addView(lStandStatusLabel)
-            addView(row(lCallButton!!, lTorchButton!!))
-            addView(row(lCameraButton!!, closeButton))
+            addView(callRow)
+            addView(cameraRow)
             addView(lShutterButton, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(10, 10, 10, 10) })
+            addView(gameRow)
+            addView(chatStatus)
+            addView(chatPanel)
+            addView(othelloPanel, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(othelloControls)
         }
-
-        return LinearLayout(this).apply {
+        chatToggle.setOnClickListener {
+            chatOpen = !chatOpen
+            if (chatOpen && othelloOpen) othelloToggle.performClick()
+            chatPanel.visibility = if (chatOpen) View.VISIBLE else View.GONE
+            chatToggle.text = if (chatOpen) "チャット一覧を閉じる" else "チャットを選ぶ"
+            refreshChatPanel()
+        }
+        val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
-            // 上半分 (ヒンジより上) に丸型チャーム、下半分に操作ボタン
             addView(avatar, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(lower, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
         }
+        othelloToggle.setOnClickListener {
+            othelloOpen = !othelloOpen
+            if (othelloOpen && chatOpen) chatToggle.performClick()
+            othelloPanel.visibility = if (othelloOpen) View.VISIBLE else View.GONE
+            othelloControls.visibility =
+                if (othelloOpen) View.VISIBLE else View.GONE
+            othelloToggle.text =
+                if (othelloOpen) "ミニゲームを閉じる" else "ミニゲーム：オセロ"
+            // 6.1: 拡大表示。盤を開いたら上半分を縮め、操作行を隠して
+            // 盤を大きくする。通話はそのまま続けられる (盤は独立View)。
+            callRow.visibility = if (othelloOpen) View.GONE else View.VISIBLE
+            cameraRow.visibility = if (othelloOpen) View.GONE else View.VISIBLE
+            chatStatus.visibility = if (othelloOpen) View.GONE else View.VISIBLE
+            lStandStatusLabel?.visibility =
+                if (othelloOpen) View.GONE else View.VISIBLE
+            (avatar.layoutParams as LinearLayout.LayoutParams).weight =
+                if (othelloOpen) 0.45f else 1f
+            (lower.layoutParams as LinearLayout.LayoutParams).weight =
+                if (othelloOpen) 1.55f else 1f
+            rootLayout.requestLayout()
+            if (othelloOpen && CharmRuntime.othelloSummary.isNotBlank()) {
+                othelloStatus.text = CharmRuntime.othelloSummary
+            }
+        }
+        return rootLayout
     }
 
     @Deprecated("Deprecated in Java")

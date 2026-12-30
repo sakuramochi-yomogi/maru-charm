@@ -195,6 +195,17 @@ class RoundCharmActivity : Activity() {
     private var pendingAutoCapture = false
     private var localShutterListener: LocalVoiceListener? = null
     private var localShutterDeadlineMs = 0L
+    // 5.9: プレビュー中に一瞬裏へ行っても即閉じない。短時間の
+    // onPause は状態を保持し、復帰でプレビュー/シャッター待ちを
+    // 再開する。保持期限を過ぎたら閉じる。
+    private var previewSuspended = false
+    private val previewSuspendTimeout = Runnable {
+        if (previewSuspended && !resumed &&
+            cameraMode == CameraMode.PREVIEW) {
+            previewSuspended = false
+            closeCameraMode("onPause保持期限切れ (裏のままだった)")
+        }
+    }
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var lastSpokenReply = ""
@@ -297,6 +308,8 @@ class RoundCharmActivity : Activity() {
         // (マニフェストの showWhenLocked / turnScreenOn と二重に指定する)
         setShowWhenLocked(true)
         setTurnScreenOn(true)
+        // 6.1: 外画面だけスリープして会話が続く問題対策。丸画面表示中は点灯維持。
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         launchRoute = intent?.getStringExtra(EXTRA_ROUTE) ?: "direct"
         // 小さいウィンドウ表示に引きずられないよう全画面を明示する。
         // (0.5まるガジェットで問題になった setDecorFitsSystemWindows(false) は使わない)
@@ -876,7 +889,15 @@ class RoundCharmActivity : Activity() {
             val heard = CharmRuntime.heardText.trim()
             // 送信直後に消えると「話した言葉が表示されない」になるため、
             // 送信中・返信・失敗の間も聞き取れた言葉を残す (1.5)。
+            // 5.9: シャッター待ちが動いているか丸画面に小さく出す
+            val shutterDiag = CharmRuntime.shutterDiag
+            heardView.textSize = if (shutterDiag.isNotEmpty() &&
+                cameraMode == CameraMode.PREVIEW && localSaveMode) 15f else 20f
             heardView.text = when {
+                cameraMode == CameraMode.PREVIEW && localSaveMode &&
+                    shutterDiag.isNotEmpty() -> shutterDiag
+                cameraMode == CameraMode.PREVIEW && localSaveMode ->
+                    "● シャッター待ちを始めてるよ…"
                 heard.isNotEmpty() &&
                     (cameraMode == CameraMode.ASKING || CharmRuntime.localActive ||
                         localSaveMode) -> "あなた: 「$heard」"
@@ -887,7 +908,8 @@ class RoundCharmActivity : Activity() {
             heardView.visibility =
                 if (cameraMode == CameraMode.ASKING || CharmRuntime.photoBusy ||
                     CharmRuntime.photoFailed || CharmRuntime.photoReply.isNotEmpty() ||
-                    CharmRuntime.localActive)
+                    CharmRuntime.localActive ||
+                    (cameraMode == CameraMode.PREVIEW && localSaveMode))
                     View.VISIBLE else View.GONE
             // マイク音量バー (通話中のみ)。声が届くとバーが伸びて色が付く。
             val bars = (CharmRuntime.micLevel * 8).toInt().coerceIn(0, 8)
@@ -1445,7 +1467,7 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 5.7")
+                appendLine("まるチャーム診断 6.1")
                 appendLine("起動経路: $launchRoute")
                 appendLine("丸画面起動: ${CharmRuntime.roundLaunchDiag}")
                 appendLine("カメラ依頼: ${CharmRuntime.pendingLocalCameraDiag()}")
@@ -1616,6 +1638,8 @@ class RoundCharmActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        setTurnScreenOn(true)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         // 5.7: 四角枠の残像対策と、時計のまま問題の切り分け診断
         applyRoundWindow()
         CharmRuntime.setRoundLaunchDiag(
@@ -1644,6 +1668,21 @@ class RoundCharmActivity : Activity() {
             }
         }
         CharmRuntime.ensureConnected(this, force = true)
+        // 5.9: onPauseで保持していたプレビューを復帰で再開する
+        if (previewSuspended && cameraMode == CameraMode.PREVIEW) {
+            previewSuspended = false
+            mainHandler.removeCallbacks(previewSuspendTimeout)
+            cameraView.visibility = View.VISIBLE
+            if (localSaveMode) {
+                CharmRuntime.setLocalCameraSession(true)
+                localShutterDeadlineMs =
+                    System.currentTimeMillis() + 90_000
+                CharmRuntime.setLocalDiag(
+                    "コマンド=カメラ / 結果=復帰でプレビュー再開")
+            }
+            if (cameraView.isAvailable) startCamera()
+            if (localSaveMode) startLocalShutterListening()
+        }
         refresh()
         // 1.7: 表示中だけ待機動画の見張りを回す
         mainHandler.removeCallbacks(playerWatchdog)
@@ -1880,16 +1919,26 @@ class RoundCharmActivity : Activity() {
             when (command) {
                 LocalCommand.SHUTTER -> {
                     CharmRuntime.setLocalDiag(
-                        "コマンド=シャッター / 結果=撮影 / 認識=端末内認識(Vosk)")
+                        "コマンド=シャッター / 結果=撮影 / 認識=端末内認識(Vosk)" +
+                            " / 聞き取り=「${text ?: "なし"}」判定=$command")
                     capturePhoto()
                 }
                 LocalCommand.CLOSE -> {
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=閉じる / 結果=カメラを閉じた" +
+                            " / 聞き取り=「${text ?: "なし"}」判定=$command")
                     CharmRuntime.setLocalStatus("ローカル音声: カメラを閉じたよ")
                     closeCameraMode("音声で閉じた")
                 }
-                else -> mainHandler.postDelayed({
-                    startLocalShutterListening()
-                }, 300)
+                else -> {
+                    // 5.8: 何が聞こえてなぜ判定できなかったかを診断に残す
+                    CharmRuntime.setLocalDiag(
+                        "コマンド=シャッター待ち / 理由=判定できなかった" +
+                            " / 聞き取り=「${text ?: "なし(時間切れ)"}」判定=$command")
+                    mainHandler.postDelayed({
+                        startLocalShutterListening()
+                    }, 100)
+                }
             }
         }
         if (started) {
@@ -1979,6 +2028,9 @@ class RoundCharmActivity : Activity() {
      * 問題の切り分け用 (本文・画像は含めない)。
      */
     private fun closeCameraMode(reason: String = "手動/通常終了") {
+        previewSuspended = false
+        mainHandler.removeCallbacks(previewSuspendTimeout)
+        CharmRuntime.setShutterDiag("")
         if (cameraMode == CameraMode.PREVIEW) {
             CharmRuntime.setLocalDiag(
                 "コマンド=カメラ / 結果=閉じた / 理由=$reason")
@@ -1998,6 +2050,9 @@ class RoundCharmActivity : Activity() {
 
     /** カメラ・写真・返信・失敗画面から戻る (×ボタン / 音量下長押し / タップ)。 */
     private fun closePhotoUi() {
+        previewSuspended = false
+        mainHandler.removeCallbacks(previewSuspendTimeout)
+        CharmRuntime.setShutterDiag("")
         stopTts()
         stopRecognizer()
         stopLocalShutterListening()
@@ -2056,6 +2111,14 @@ class RoundCharmActivity : Activity() {
             closeCameraMode("エラー: カメラのサイズが取れない")
             return
         }
+        // 5.8: cameraThread/cameraHandler を先に用意する。従来は
+        // imageReader のリスナー登録 (cameraHandler 使用) のあとで
+        // 初期化していたため、初回は handler が null のまま登録され、
+        // 撮影結果の受け取りスレッドが不定になっていた。
+        if (cameraThread == null) {
+            cameraThread = HandlerThread("maru-charm-camera").also { it.start() }
+            cameraHandler = Handler(cameraThread!!.looper)
+        }
         imageReader = ImageReader.newInstance(
             captureSize.width, captureSize.height, ImageFormat.JPEG, 2)
         imageReader?.setOnImageAvailableListener({ reader ->
@@ -2070,10 +2133,6 @@ class RoundCharmActivity : Activity() {
             }
         }, cameraHandler)
         cameraView.surfaceTexture?.setDefaultBufferSize(previewSize.width, previewSize.height)
-        if (cameraThread == null) {
-            cameraThread = HandlerThread("maru-charm-camera").also { it.start() }
-            cameraHandler = Handler(cameraThread!!.looper)
-        }
         try {
             manager.openCamera(cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(device: CameraDevice) {
@@ -2770,7 +2829,17 @@ class RoundCharmActivity : Activity() {
         stopRecognizer()
         stopLocalShutterListening()
         if (cameraMode == CameraMode.PREVIEW) {
-            closeCameraMode("onPause (画面が裏へ行った)")
+            // 5.9: 即閉じない。カメラ実体だけ止めて状態を保持し、
+            // 15秒以内に復帰したらプレビュー/シャッター待ちを再開。
+            // 閉じた直後のフルスクリーン通知等で一瞬裏へ行く経路で
+            // 開いた直後のカメラが消えるのを防ぐ。
+            previewSuspended = true
+            closeCamera()
+            CharmRuntime.setLocalDiag(
+                "コマンド=カメラ / 結果=onPauseで保持中" +
+                    " / 15秒以内の復帰で再開")
+            mainHandler.removeCallbacks(previewSuspendTimeout)
+            mainHandler.postDelayed(previewSuspendTimeout, 15_000)
         } else closeCamera()
         if (cameraMode == CameraMode.ASKING) {
             CharmRuntime.setPhoto("タップで送るか、×か音量下長押しで戻ってね")
@@ -2781,6 +2850,9 @@ class RoundCharmActivity : Activity() {
     }
 
     override fun onDestroy() {
+        previewSuspended = false
+        mainHandler.removeCallbacks(previewSuspendTimeout)
+        CharmRuntime.setShutterDiag("")
         CharmRuntime.setRoundResumed(false)
         motionFrameRunning = false
         mainHandler.removeCallbacks(motionFrame)

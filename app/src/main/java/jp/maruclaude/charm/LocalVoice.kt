@@ -32,7 +32,7 @@ enum class LocalCommand {
 object LocalCommandParser {
     /** 空白・句読点を落として判定しやすくする。 */
     private fun normalize(text: String): String =
-        text.lowercase()
+        text.lowercase().replace("[unk]", "")
             .replace(Regex("[\\s　、。,.!?！？「」『』・ー〜~]"), "")
 
     /**

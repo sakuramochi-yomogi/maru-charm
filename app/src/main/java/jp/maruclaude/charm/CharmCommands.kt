@@ -272,8 +272,22 @@ object CharmCommands {
                 JSONObject().put("call", if (ended) "ended" else "not_in_call")
             },
         )
+        // L字オセロの盤面 (6.0)。子供と遊ぶとき盤面を理解できるよう、
+        // 石配置・石数・直近手・合法手を返す。
+        val game = listOf(
+            Command(
+                name = "game.state",
+                description = "L字モード下半分のオセロの最新盤面を返します (要約・石配置・石数・手番・直近手・合法手。子供=白、さくらもち=黒の弱めCPU)。オセロ・盤面・石数・手番について答える前には推測せず、必ずその都度これを呼んでください。子供が打つたび盤面は変わります。",
+            ) { _ ->
+                JSONObject()
+                    .put("playing", CharmRuntime.othelloPlaying)
+                    .put("summary", CharmRuntime.othelloSummary)
+                    .put("updated_at_ms", CharmRuntime.othelloUpdatedAtMs)
+                    .put("state", CharmRuntime.othelloState)
+            },
+        )
         TorchController.ensureCallback(app)
-        return listOf(displayCard) + media + torch + camera + call
+        return listOf(displayCard) + media + torch + camera + call + game
     }
 
     /**
