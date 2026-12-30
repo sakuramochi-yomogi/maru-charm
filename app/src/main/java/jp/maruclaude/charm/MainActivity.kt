@@ -200,7 +200,7 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 6.2", 24f))
+        root.addView(label("まるチャーム 6.3", 24f))
         root.addView(label(
             "丸画面とL字で、さくらもちと話したり遊んだりできるよ。説明はタップで開くよ。",
             14f,
@@ -768,7 +768,7 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 6.2" +
+                appendLine("まるチャーム診断 6.3" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
                     // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
@@ -1034,7 +1034,7 @@ class MainActivity : Activity() {
                 setTextColor(Color.WHITE)
             })
             addView(Button(this@MainActivity).apply {
-                text = "L字モードを閉じる"
+                text = "L字を閉じる"
                 textSize = 20f
                 setOnClickListener { exitLStandMode(manual = true) }
             })
@@ -1050,8 +1050,11 @@ class MainActivity : Activity() {
 
         fun bigButton(text: String, action: () -> Unit) = Button(this).apply {
             this.text = text
-            textSize = 20f
-            minHeight = 150
+            textSize = 18f
+            // 6.3: 2行になるとゲーム画面を圧迫するので必ず1行
+            maxLines = 1
+            ellipsize = android.text.TextUtils.TruncateAt.END
+            minHeight = 130
             setTextColor(Color.WHITE)
             background = android.graphics.drawable.GradientDrawable().apply {
                 setColor(Color.rgb(38, 38, 42))
@@ -1107,7 +1110,7 @@ class MainActivity : Activity() {
             }
             refreshLStandLabels()
         }
-        val closeButton = bigButton("L字モードを閉じる") {
+        val closeButton = bigButton("L字を閉じる") {
             exitLStandMode(manual = true)
         }
         lShutterButton = bigButton("シャッター（端末へ保存）") {
@@ -1324,9 +1327,9 @@ class MainActivity : Activity() {
             chatStatus.text = "チャット: ${CharmRuntime.activeChatLabel(this)}"
             chatPanel.removeAllViews()
             chatPanel.addView(TextView(this).apply {
-                text = "Museアプリ側の既存サブチャット一覧は取得できないよ。" +
-                    "ここで作った枠が一覧に出て、選ぶと次の通話から" +
-                    "そのチャットになるよ。"
+                text = "既存サブチャットの一覧を取る口は、coreにも公式SDKにも" +
+                    "無かったよ (公式もメイン/最後のサブ/新規だけ)。" +
+                    "IDが分かれば下から既存チャットを追加できるよ。"
                 textSize = 15f
                 setTextColor(Color.rgb(200, 200, 205))
                 setPadding(16, 8, 16, 8)
@@ -1335,6 +1338,25 @@ class MainActivity : Activity() {
                 val name = CharmRuntime.createSubChat(this)
                 refreshChatPanel()
                 toast("「$name」を作って選んだよ")
+            }))
+            val existingIdInput = EditText(this).apply {
+                hint = "既存チャットのID (UUID) を貼ってね"
+                textSize = 15f
+                setTextColor(Color.WHITE)
+                setHintTextColor(Color.rgb(150, 150, 155))
+                inputType = InputType.TYPE_CLASS_TEXT
+                setPadding(24, 20, 24, 20)
+            }
+            chatPanel.addView(existingIdInput)
+            chatPanel.addView(row(bigButton("既存チャットを追加") {
+                val raw = existingIdInput.text.toString().trim()
+                val name = CharmRuntime.addExistingChat(this, raw)
+                if (name != null) {
+                    refreshChatPanel()
+                    toast("「$name」を追加して選んだよ")
+                } else {
+                    toast("IDの形が違うみたい。UUIDをそのまま貼ってね")
+                }
             }))
             CharmRuntime.chatChoices(this).forEach { (name, id) ->
                 chatPanel.addView(row(bigButton(
@@ -1389,9 +1411,9 @@ class MainActivity : Activity() {
             chatStatus.visibility = if (gameOpen) View.GONE else View.VISIBLE
             chatScroll.visibility = if (chatOpen) View.VISIBLE else View.GONE
             gamePanel.visibility = if (gameOpen) View.VISIBLE else View.GONE
-            gameToggle.text = if (gameOpen) "ミニゲームを閉じる" else "ミニゲーム"
+            gameToggle.text = if (gameOpen) "ゲームを閉じる" else "ミニゲーム"
             chatToggle.text =
-                if (chatOpen) "チャット一覧を閉じる" else "チャットを選ぶ"
+                if (chatOpen) "一覧を閉じる" else "チャットを選ぶ"
             if (!gameOpen) breakout.pause()
         }
         chatToggle.setOnClickListener {

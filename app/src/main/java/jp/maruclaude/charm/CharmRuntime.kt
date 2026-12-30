@@ -209,6 +209,34 @@ object CharmRuntime {
         return label
     }
 
+    /** 6.3: 既存サブチャットをID指定で追加する。
+     *  調査結果: core v0.4.0 の ChatKt には /chat/stream・/chat/history・
+     *  /chat/subscribe・openSideChat しか無く、一覧取得の口が無い。
+     *  公式SDK (ESP32) の Settings > Chat もメイン/最後のサブ/新規のみで
+     *  一覧は無い。よって一覧表示はできず、IDが分かっている場合の
+     *  手入力追加が代替案。UUIDでなければ null。 */
+    fun addExistingChat(context: Context, rawId: String): String? {
+        val id = runCatching {
+            java.util.UUID.fromString(rawId.trim()).toString()
+        }.getOrNull() ?: return null
+        val prefs = context.applicationContext
+            .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val existing = chatChoices(context)
+        existing.firstOrNull { it.second == id }?.let {
+            selectChat(context, id)
+            return it.first
+        }
+        val label = "既存チャット${existing.size}"
+        val slots = existing.drop(1) + (label to id)
+        prefs.edit()
+            .putString(KEY_CHAT_SLOTS,
+                slots.joinToString("\n") { "${it.first}\t${it.second}" })
+            .putString(KEY_CHAT_ACTIVE, id)
+            .commit()
+        notifyListeners()
+        return label
+    }
+
     fun chatSessionId(context: Context): String {
         val prefs = context.applicationContext
             .getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -904,7 +932,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "6.2",
+            version = "6.3",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
