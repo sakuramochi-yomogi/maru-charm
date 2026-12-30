@@ -189,7 +189,7 @@ object CharmRuntime {
 
     fun selectChat(context: Context, id: String) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .edit().putString(KEY_CHAT_ACTIVE, id).apply()
+            .edit().putString(KEY_CHAT_ACTIVE, id).commit()
         notifyListeners()
     }
 
@@ -204,7 +204,7 @@ object CharmRuntime {
             .putString(KEY_CHAT_SLOTS,
                 slots.joinToString("\n") { "${it.first}\t${it.second}" })
             .putString(KEY_CHAT_ACTIVE, id)
-            .apply()
+            .commit()
         notifyListeners()
         return label
     }
@@ -904,7 +904,7 @@ object CharmRuntime {
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "6.1",
+            version = "6.2",
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +

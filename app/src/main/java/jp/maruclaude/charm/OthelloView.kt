@@ -8,6 +8,8 @@ import android.os.Handler
 import android.os.Looper
 import android.view.MotionEvent
 import android.view.View
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.min
 import kotlin.random.Random
 
@@ -36,6 +38,13 @@ class OthelloView(context: Context) : View(context) {
     private var lastMoveBy = EMPTY
     private val history = mutableListOf<IntArray>() // undo用 (盤+手番)
     private val handler = Handler(Looper.getMainLooper())
+    // 6.2: ひっくり返りアニメーション。対戦してる感が出るよう、
+    // 置いた石が弾み、裏返る石が順に回転して色が変わる。
+    private var animFlips: List<Int> = emptyList()
+    private var animPlaced = -1
+    private var animColor = EMPTY
+    private var animStartMs = 0L
+    private val animating: Boolean get() = animPlaced >= 0
     private val random = Random(System.currentTimeMillis())
 
     private val boardPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -85,6 +94,7 @@ class OthelloView(context: Context) : View(context) {
         lastMove = -1
         lastMoveBy = EMPTY
         history.clear()
+        animFlips = emptyList(); animPlaced = -1; animColor = EMPTY
         handler.removeCallbacksAndMessages(null)
         notifyState()
         invalidate()
@@ -93,7 +103,7 @@ class OthelloView(context: Context) : View(context) {
 
     /** 子供の直前の一手まで戻す (CPUの手も一緒に取り消す)。 */
     fun undo() {
-        if (cpuThinking) return
+        if (cpuThinking || animating) return
         // history には各手の直前の盤が入っている。子供の手番の
         // 状態まで巻き戻す。
         while (history.isNotEmpty()) {
@@ -109,66 +119,98 @@ class OthelloView(context: Context) : View(context) {
         invalidate()
     }
 
+    // 6.2: 与えられた領域 (L字の下半分) いっぱいに広がり、
+    // 盤はその中で中央に正方形で描く。ヒンジ部分にはみ出さない。
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val w = MeasureSpec.getSize(widthMeasureSpec)
         val h = MeasureSpec.getSize(heightMeasureSpec)
-        val size = when {
-            w > 0 && h > 0 -> min(w, h)
-            w > 0 -> w
-            else -> h
-        }
-        setMeasuredDimension(size, size)
+        setMeasuredDimension(
+            if (w > 0) w else h,
+            if (h > 0) h else w,
+        )
     }
+
+    private fun boardSize(): Float = min(width, height).toFloat()
+    private fun boardOffsetX(): Float = (width - boardSize()) / 2f
+    private fun boardOffsetY(): Float = (height - boardSize()) / 2f
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val size = min(width, height).toFloat()
+        val size = boardSize()
         if (size <= 0f) return
         val cell = size / 8f
-        canvas.drawRect(0f, 0f, size, size, boardPaint)
+        val ox = boardOffsetX()
+        val oy = boardOffsetY()
+        canvas.drawRect(ox, oy, ox + size, oy + size, boardPaint)
         for (i in 0..8) {
-            canvas.drawLine(i * cell, 0f, i * cell, size, linePaint)
-            canvas.drawLine(0f, i * cell, size, i * cell, linePaint)
+            canvas.drawLine(ox + i * cell, oy, ox + i * cell, oy + size, linePaint)
+            canvas.drawLine(ox, oy + i * cell, ox + size, oy + i * cell, linePaint)
         }
-        val hints = if (!gameOver && turn == WHITE && !cpuThinking)
+        val hints = if (!gameOver && turn == WHITE && !cpuThinking && !animating)
             legalMoves(WHITE) else emptyList()
+        // 6.2: アニメーションの進み具合 (置いた石の弾み + 裏返りの回転)
+        val animT = if (animating)
+            ((System.currentTimeMillis() - animStartMs) / 620f).coerceIn(0f, 1f)
+        else 1f
         for (y in 0..7) for (x in 0..7) {
             val idx = y * 8 + x
-            val cx = (x + 0.5f) * cell
-            val cy = (y + 0.5f) * cell
-            when (board[idx]) {
-                BLACK -> canvas.drawCircle(cx, cy, cell * 0.42f, blackPaint)
-                WHITE -> {
-                    canvas.drawCircle(cx, cy, cell * 0.42f, whitePaint)
-                    // 白石に小さな顔 (Jolly風)
-                    val eye = cell * 0.045f
-                    canvas.drawCircle(cx - cell * 0.15f, cy - cell * 0.05f, eye, facePaint)
-                    canvas.drawCircle(cx + cell * 0.15f, cy - cell * 0.05f, eye, facePaint)
-                    canvas.drawCircle(cx - cell * 0.24f, cy + cell * 0.10f, cell * 0.07f, cheekPaint)
-                    canvas.drawCircle(cx + cell * 0.24f, cy + cell * 0.10f, cell * 0.07f, cheekPaint)
+            val cx = ox + (x + 0.5f) * cell
+            val cy = oy + (y + 0.5f) * cell
+            var drawColor = board[idx]
+            var scaleX = 1f
+            var scaleY = 1f
+            if (animating && idx == animPlaced) {
+                // 置いた瞬間に少し大きく弾んで収まる
+                val pop = 1f + 0.35f * (1f - animT) * (1f - animT)
+                scaleX = pop; scaleY = pop
+            } else if (animating && idx in animFlips) {
+                // 置いた石から近い順に、横回転しながら裏返る
+                val order = animFlips.indexOf(idx)
+                val local = ((animT * 1.6f) - order * 0.08f).coerceIn(0f, 1f)
+                scaleX = abs(cos(local * Math.PI)).toFloat().coerceAtLeast(0.08f)
+                if (local < 0.5f) {
+                    drawColor = if (animColor == BLACK) WHITE else BLACK
                 }
+            }
+            if (drawColor != EMPTY) {
+                canvas.save()
+                canvas.translate(cx, cy)
+                canvas.scale(scaleX, scaleY)
+                when (drawColor) {
+                    BLACK -> canvas.drawCircle(0f, 0f, cell * 0.42f, blackPaint)
+                    WHITE -> {
+                        canvas.drawCircle(0f, 0f, cell * 0.42f, whitePaint)
+                        // 白石に小さな顔 (Jolly風)
+                        val eye = cell * 0.045f
+                        canvas.drawCircle(-cell * 0.15f, -cell * 0.05f, eye, facePaint)
+                        canvas.drawCircle(cell * 0.15f, -cell * 0.05f, eye, facePaint)
+                        canvas.drawCircle(-cell * 0.24f, cell * 0.10f, cell * 0.07f, cheekPaint)
+                        canvas.drawCircle(cell * 0.24f, cell * 0.10f, cell * 0.07f, cheekPaint)
+                    }
+                }
+                canvas.restore()
             }
             if (idx in hints) {
                 canvas.drawCircle(cx, cy, cell * 0.13f, hintPaint)
             }
-            if (idx == lastMove) {
+            if (idx == lastMove && !animating) {
                 canvas.drawCircle(cx, cy, cell * 0.46f, lastPaint)
             }
         }
+        if (animating) postInvalidateDelayed(16)
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
         if (event.action != MotionEvent.ACTION_UP) return true
-        if (gameOver || cpuThinking || turn != WHITE) return true
-        val size = min(width, height).toFloat()
+        if (gameOver || cpuThinking || animating || turn != WHITE) return true
+        val size = boardSize()
         if (size <= 0f) return true
-        val x = (event.x / (size / 8f)).toInt()
-        val y = (event.y / (size / 8f)).toInt()
+        val x = ((event.x - boardOffsetX()) / (size / 8f)).toInt()
+        val y = ((event.y - boardOffsetY()) / (size / 8f)).toInt()
         if (x !in 0..7 || y !in 0..7) return true
         val idx = y * 8 + x
         if (flipsFor(idx, WHITE).isEmpty()) return true
-        applyMove(idx, WHITE)
-        advance()
+        applyMoveAnimated(idx, WHITE)
         return true
     }
 
@@ -199,7 +241,30 @@ class OthelloView(context: Context) : View(context) {
     private fun legalMoves(color: Int): List<Int> =
         (0..63).filter { flipsFor(it, color).isNotEmpty() }
 
-    private fun applyMove(idx: Int, color: Int) {
+    /** 6.2: 石を置いて裏返りアニメーションを見せてから手番を進める。 */
+    private fun applyMoveAnimated(idx: Int, color: Int) {
+        val flips = applyMove(idx, color)
+        // 置いた石から近い順に裏返す
+        animFlips = flips.sortedBy { f ->
+            val dx = (f % 8) - (idx % 8)
+            val dy = (f / 8) - (idx / 8)
+            dx * dx + dy * dy
+        }
+        animPlaced = idx
+        animColor = color
+        if (color == BLACK) cpuThinking = true
+        animStartMs = System.currentTimeMillis()
+        notifyState()
+        invalidate()
+        handler.postDelayed({
+            animFlips = emptyList(); animPlaced = -1; animColor = EMPTY
+            cpuThinking = false
+            invalidate()
+            advance()
+        }, 680)
+    }
+
+    private fun applyMove(idx: Int, color: Int): List<Int> {
         val snap = IntArray(67)
         board.copyInto(snap, 0, 0, 64)
         snap[64] = turn
@@ -211,6 +276,7 @@ class OthelloView(context: Context) : View(context) {
         flips.forEach { board[it] = color }
         lastMove = idx
         lastMoveBy = color
+        return flips
     }
 
     /** 手番を進め、パス・終局・CPU手番を処理する。 */
@@ -249,9 +315,8 @@ class OthelloView(context: Context) : View(context) {
                 advance()
                 return@postDelayed
             }
-            applyMove(chooseCpuMove(moves), BLACK)
-            advance()
-        }, 800)
+            applyMoveAnimated(chooseCpuMove(moves), BLACK)
+        }, 1500) // 6.2: 早すぎたので、考えてる間を長めに置く
     }
 
     /**
@@ -336,6 +401,7 @@ class OthelloView(context: Context) : View(context) {
 
     override fun onDetachedFromWindow() {
         handler.removeCallbacksAndMessages(null)
+        animFlips = emptyList(); animPlaced = -1; animColor = EMPTY
         cpuThinking = false
         super.onDetachedFromWindow()
     }

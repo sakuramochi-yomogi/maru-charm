@@ -200,7 +200,7 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 6.1", 24f))
+        root.addView(label("まるチャーム 6.2", 24f))
         root.addView(label(
             "丸画面とL字で、さくらもちと話したり遊んだりできるよ。説明はタップで開くよ。",
             14f,
@@ -452,6 +452,8 @@ class MainActivity : Activity() {
             toast(if (next) "充電中だけ聞き取るよ" else "常時聞き取るよ。電池に注意してね")
         })
         // 2.6: 閉じたまま聞き取り続けるための端末設定案内
+        // 6.2: 電源管理はここだけに集約 (一番下にあった重複ボタンを削除)
+        root.addView(label("電源管理（電池・ロック画面表示）", 16f))
         val batteryLabel = label("", 14f)
         fun refreshBattery() {
             val pm = getSystemService(PowerManager::class.java)
@@ -766,7 +768,7 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 6.1" +
+                appendLine("まるチャーム診断 6.2" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
                     // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
@@ -808,15 +810,6 @@ class MainActivity : Activity() {
                 true
             }
         })
-        root.addView(button("バッテリー設定を開く(「制限なし」がおすすめ)") {
-            startActivity(
-                Intent(
-                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                    Uri.parse("package:$packageName"),
-                )
-            )
-        })
-
         root.addView(
             label(
                 "ライセンス: 本アプリは nuitsjp/echo-muse (MIT) と muse-gadget-android (MIT) を" +
@@ -1121,32 +1114,101 @@ class MainActivity : Activity() {
             avatar.capturePhoto()
         }.apply { visibility = View.GONE }
 
-        // 6.0: L字下半分のミニゲーム「さくらもちとオセロ」。
-        // 通話中でも盤を触れる。盤は下半分の独立Viewでタッチを
-        // 消費するので、上半分アバターのタップ (通話開始/終了・
-        // 割り込み) には届かず、盤操作で通話が誤発火しない。
+        // 6.2: L字下半分のミニゲーム (オセロ / ブロック崩し / ジャンケン)。
+        // 盤やゲーム画面は下半分の中だけに収め、ヒンジ (曲がる部分) には
+        // かからない。通話中でも触れる独立Viewで、上半分アバターの
+        // タップ (通話開始/終了・割り込み) には届かない。
         val othello = OthelloView(this)
-        val othelloStatus = TextView(this).apply {
+        val breakout = BreakoutView(this)
+        val gameStatus = TextView(this).apply {
             textSize = 17f
             setTextColor(Color.WHITE)
             gravity = android.view.Gravity.CENTER
             setPadding(0, 6, 0, 6)
         }
         othello.onStateChanged = { text ->
-            runOnUiThread { othelloStatus.text = text }
+            runOnUiThread { gameStatus.text = text }
         }
-        othello.reset(childFirst = true)
-        var othelloOpen = false
-        val othelloPanel = LinearLayout(this).apply {
+        breakout.onStateChanged = { text ->
+            runOnUiThread { gameStatus.text = text }
+        }
+
+        // --- ジャンケン (6.2) ---
+        val jankenHands = listOf("✊ グー", "✌ チョキ", "✋ パー")
+        var jankenStreak = 0
+        var jankenWins = 0
+        var jankenLosses = 0
+        var jankenDraws = 0
+        var jankenBusy = false
+        val jankenMine = TextView(this).apply {
+            text = "さくらもち: ？？？"
+            textSize = 34f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 24, 0, 8)
+        }
+        val jankenResult = TextView(this).apply {
+            text = "下のボタンで手を選んでね"
+            textSize = 24f
+            setTextColor(Color.rgb(255, 220, 150))
+            gravity = android.view.Gravity.CENTER
+            setPadding(0, 8, 0, 8)
+        }
+        val jankenScore = TextView(this).apply {
+            text = "連勝 0 / 勝ち 0・負け 0・あいこ 0"
+            textSize = 18f
+            setTextColor(Color.WHITE)
+            gravity = android.view.Gravity.CENTER
+        }
+        fun jankenScoreText(): String =
+            "連勝 $jankenStreak / 勝ち $jankenWins・負け $jankenLosses・あいこ $jankenDraws"
+        val jankenPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = android.view.Gravity.CENTER_HORIZONTAL
+            gravity = android.view.Gravity.CENTER
             visibility = View.GONE
-            addView(othelloStatus)
-            addView(othello, LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, 0, 1f,
-            ).apply { gravity = android.view.Gravity.CENTER_HORIZONTAL })
+            addView(jankenMine)
+            addView(jankenResult)
+            addView(jankenScore)
         }
-        val othelloToggle = bigButton("ミニゲーム：オセロ") { }
+        fun playJanken(mine: Int) {
+            if (jankenBusy) return
+            jankenBusy = true
+            jankenMine.text = "さくらもち: ジャン…ケン…"
+            jankenResult.text = "きみ: ${jankenHands[mine]}"
+            mainHandler.postDelayed({
+                val cpu = (0..2).random()
+                jankenMine.text = "さくらもち: ${jankenHands[cpu]}"
+                val diff = (mine - cpu + 3) % 3
+                when (diff) {
+                    0 -> {
+                        jankenDraws++
+                        jankenResult.text = "あいこだよ。もう一回!"
+                    }
+                    2 -> {
+                        // グー(0)はチョキ(1)、チョキはパー(2)、パーはグーに勝つ
+                        jankenWins++
+                        jankenStreak++
+                        jankenResult.text =
+                            if (jankenStreak >= 2) "きみの勝ち! $jankenStreak 連勝だよ!"
+                            else "きみの勝ち!"
+                    }
+                    else -> {
+                        jankenLosses++
+                        jankenStreak = 0
+                        jankenResult.text = "さくらもちの勝ち!"
+                    }
+                }
+                jankenScore.text = jankenScoreText()
+                gameStatus.text = "ジャンケン: ${jankenScoreText()}"
+                jankenBusy = false
+            }, 700)
+        }
+        val jankenControls = row(
+            bigButton("✊ グー") { playJanken(0) },
+            bigButton("✌ チョキ") { playJanken(1) },
+            bigButton("✋ パー") { playJanken(2) },
+        ).apply { visibility = View.GONE }
+
         val othelloReset = bigButton("はじめから") {
             othello.reset(othello.isChildFirst())
         }
@@ -1155,10 +1217,7 @@ class MainActivity : Activity() {
             othello.reset(next)
         }
         val othelloUndo = bigButton("待った") { othello.undo() }
-        val othelloControls = row(othelloReset, othelloFirst, othelloUndo).apply {
-            visibility = View.GONE
-        }
-        // 先手表示は状態文言と合わせて更新する
+        val othelloControls = row(othelloReset, othelloFirst, othelloUndo)
         val baseStateChanged = othello.onStateChanged
         othello.onStateChanged = { text ->
             baseStateChanged?.invoke(text)
@@ -1169,7 +1228,85 @@ class MainActivity : Activity() {
         }
         othello.reset(childFirst = true)
 
-        // 6.1: チャット選択 (基本はいつものチャット、L字で一覧から選べる)
+        val breakoutToggle = bigButton("スタート / 一時停止") {
+            breakout.toggleStart()
+        }
+        val breakoutReset = bigButton("はじめから") { breakout.reset() }
+        val breakoutControls = row(breakoutToggle, breakoutReset).apply {
+            visibility = View.GONE
+        }
+
+        // ゲーム選択 (オセロ / ブロック崩し / ジャンケン)
+        var currentGame = "othello"
+        val choiceOthello = bigButton("● オセロ") { }
+        val choiceBreakout = bigButton("ブロック崩し") { }
+        val choiceJanken = bigButton("ジャンケン") { }
+        listOf(choiceOthello, choiceBreakout, choiceJanken).forEach {
+            it.textSize = 17f
+            it.minHeight = 110
+        }
+        fun selectGame(name: String) {
+            currentGame = name
+            othello.visibility = if (name == "othello") View.VISIBLE else View.GONE
+            breakout.visibility = if (name == "breakout") View.VISIBLE else View.GONE
+            jankenPanel.visibility = if (name == "janken") View.VISIBLE else View.GONE
+            othelloControls.visibility =
+                if (name == "othello") View.VISIBLE else View.GONE
+            breakoutControls.visibility =
+                if (name == "breakout") View.VISIBLE else View.GONE
+            jankenControls.visibility =
+                if (name == "janken") View.VISIBLE else View.GONE
+            if (name != "breakout") breakout.pause()
+            choiceOthello.text = if (name == "othello") "● オセロ" else "オセロ"
+            choiceBreakout.text =
+                if (name == "breakout") "● ブロック崩し" else "ブロック崩し"
+            choiceJanken.text = if (name == "janken") "● ジャンケン" else "ジャンケン"
+            gameStatus.text = when (name) {
+                "breakout" -> "ブロック崩し: スタートを押して、指でなぞってね"
+                "janken" -> "ジャンケン: ${jankenScoreText()}"
+                else -> CharmRuntime.othelloSummary.ifBlank {
+                    "白(きみ) 2 - 黒(さくらもち) 2 / きみの番だよ"
+                }
+            }
+        }
+        choiceOthello.setOnClickListener { selectGame("othello") }
+        choiceBreakout.setOnClickListener { selectGame("breakout") }
+        choiceJanken.setOnClickListener { selectGame("janken") }
+
+        val gameContainer = FrameLayout(this).apply {
+            addView(othello, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+            addView(breakout, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ).apply { })
+            addView(jankenPanel, FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ))
+        }
+        breakout.visibility = View.GONE
+        val gamePanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            addView(row(choiceOthello, choiceBreakout, choiceJanken))
+            addView(gameStatus)
+            addView(gameContainer, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+            addView(othelloControls)
+            addView(breakoutControls)
+            addView(jankenControls)
+        }
+        var gameOpen = false
+        val gameToggle = bigButton("ミニゲーム") { }
+
+        // 6.2: チャット選択。既存の Muse サブチャット一覧を取得する口は
+        // 未確認なので、一覧に出るのは「いつものチャット」と、この画面で
+        // 作った名前付き枠だけ。その旨と作成ボタンを一番上に出す。
+        // 一覧はスクロール可能にして、下半分からはみ出して
+        // 作成ボタンが見えなくなる問題 (6.1実機) を防ぐ。
         val chatStatus = TextView(this).apply {
             textSize = 16f
             setTextColor(Color.WHITE)
@@ -1178,25 +1315,36 @@ class MainActivity : Activity() {
         }
         val chatPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+        }
+        val chatScroll = ScrollView(this).apply {
             visibility = View.GONE
+            addView(chatPanel)
         }
         fun refreshChatPanel() {
             chatStatus.text = "チャット: ${CharmRuntime.activeChatLabel(this)}"
             chatPanel.removeAllViews()
+            chatPanel.addView(TextView(this).apply {
+                text = "Museアプリ側の既存サブチャット一覧は取得できないよ。" +
+                    "ここで作った枠が一覧に出て、選ぶと次の通話から" +
+                    "そのチャットになるよ。"
+                textSize = 15f
+                setTextColor(Color.rgb(200, 200, 205))
+                setPadding(16, 8, 16, 8)
+            })
+            chatPanel.addView(row(bigButton("＋ 新しいサブチャットを作る") {
+                val name = CharmRuntime.createSubChat(this)
+                refreshChatPanel()
+                toast("「$name」を作って選んだよ")
+            }))
             CharmRuntime.chatChoices(this).forEach { (name, id) ->
                 chatPanel.addView(row(bigButton(
                     if (name == CharmRuntime.activeChatLabel(this))
-                        "● $name" else name) {
+                        "● $name（いま）" else name) {
                     CharmRuntime.selectChat(this, id)
                     refreshChatPanel()
                     toast("「$name」にしたよ。次の通話からこのチャットだよ")
                 }))
             }
-            chatPanel.addView(row(bigButton("＋ 新しいサブチャット") {
-                val name = CharmRuntime.createSubChat(this)
-                refreshChatPanel()
-                toast("「$name」を作って選んだよ")
-            }))
         }
         var chatOpen = false
         val chatToggle = bigButton("チャットを選ぶ") { }
@@ -1204,11 +1352,11 @@ class MainActivity : Activity() {
 
         val callRow = row(lCallButton!!, lTorchButton!!)
         val cameraRow = row(lCameraButton!!, closeButton)
-        val gameRow = row(othelloToggle, chatToggle)
+        val gameRow = row(gameToggle, chatToggle)
         val lower = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.BLACK)
-            // 6.1: 3ボタン方式の下部ナビ (戻る等) と被らない余白
+            // 3ボタン方式の下部ナビ (戻る等) と被らない余白
             setPadding(36, 24, 36, 150)
             lStandStatusLabel = TextView(this@MainActivity).apply {
                 textSize = 16f
@@ -1225,17 +1373,40 @@ class MainActivity : Activity() {
             ).apply { setMargins(10, 10, 10, 10) })
             addView(gameRow)
             addView(chatStatus)
-            addView(chatPanel)
-            addView(othelloPanel, LinearLayout.LayoutParams(
+            addView(chatScroll, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-            addView(othelloControls)
+            // ゲームは下半分の中だけ (weight=1 の残り全部)
+            addView(gamePanel, LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        }
+        // 上下は常に半分ずつ。ゲーム/チャットを開いても上半分を
+        // 縮めないので、盤がヒンジ部分にかからない (6.1実機の指摘)。
+        fun refreshLower() {
+            val focus = gameOpen || chatOpen
+            callRow.visibility = if (focus) View.GONE else View.VISIBLE
+            cameraRow.visibility = if (focus) View.GONE else View.VISIBLE
+            lStandStatusLabel?.visibility = if (focus) View.GONE else View.VISIBLE
+            chatStatus.visibility = if (gameOpen) View.GONE else View.VISIBLE
+            chatScroll.visibility = if (chatOpen) View.VISIBLE else View.GONE
+            gamePanel.visibility = if (gameOpen) View.VISIBLE else View.GONE
+            gameToggle.text = if (gameOpen) "ミニゲームを閉じる" else "ミニゲーム"
+            chatToggle.text =
+                if (chatOpen) "チャット一覧を閉じる" else "チャットを選ぶ"
+            if (!gameOpen) breakout.pause()
         }
         chatToggle.setOnClickListener {
             chatOpen = !chatOpen
-            if (chatOpen && othelloOpen) othelloToggle.performClick()
-            chatPanel.visibility = if (chatOpen) View.VISIBLE else View.GONE
-            chatToggle.text = if (chatOpen) "チャット一覧を閉じる" else "チャットを選ぶ"
+            if (chatOpen) gameOpen = false
             refreshChatPanel()
+            refreshLower()
+        }
+        gameToggle.setOnClickListener {
+            gameOpen = !gameOpen
+            if (gameOpen) {
+                chatOpen = false
+                selectGame(currentGame)
+            }
+            refreshLower()
         }
         val rootLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -1244,30 +1415,6 @@ class MainActivity : Activity() {
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
             addView(lower, LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
-        }
-        othelloToggle.setOnClickListener {
-            othelloOpen = !othelloOpen
-            if (othelloOpen && chatOpen) chatToggle.performClick()
-            othelloPanel.visibility = if (othelloOpen) View.VISIBLE else View.GONE
-            othelloControls.visibility =
-                if (othelloOpen) View.VISIBLE else View.GONE
-            othelloToggle.text =
-                if (othelloOpen) "ミニゲームを閉じる" else "ミニゲーム：オセロ"
-            // 6.1: 拡大表示。盤を開いたら上半分を縮め、操作行を隠して
-            // 盤を大きくする。通話はそのまま続けられる (盤は独立View)。
-            callRow.visibility = if (othelloOpen) View.GONE else View.VISIBLE
-            cameraRow.visibility = if (othelloOpen) View.GONE else View.VISIBLE
-            chatStatus.visibility = if (othelloOpen) View.GONE else View.VISIBLE
-            lStandStatusLabel?.visibility =
-                if (othelloOpen) View.GONE else View.VISIBLE
-            (avatar.layoutParams as LinearLayout.LayoutParams).weight =
-                if (othelloOpen) 0.45f else 1f
-            (lower.layoutParams as LinearLayout.LayoutParams).weight =
-                if (othelloOpen) 1.55f else 1f
-            rootLayout.requestLayout()
-            if (othelloOpen && CharmRuntime.othelloSummary.isNotBlank()) {
-                othelloStatus.text = CharmRuntime.othelloSummary
-            }
         }
         return rootLayout
     }
