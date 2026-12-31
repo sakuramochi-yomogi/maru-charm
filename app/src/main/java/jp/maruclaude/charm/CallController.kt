@@ -3,6 +3,11 @@ package jp.maruclaude.charm
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import jp.nuits.muse.audio.AndroidMic24kCapture
 import jp.nuits.muse.audio.AndroidPcm24kTrack
 import jp.nuits.muse.protocol.CallSilenceTimer
@@ -34,6 +39,11 @@ class CallController(
     private val scope: CoroutineScope,
 ) {
     private var job: Job? = null
+    // 6.7: 通話の音の優先権 (AudioFocus)。宣言したリクエストを保持し、
+    // 通話終了時に同じものを返す。世代番号で、前の通話の遅れた終了処理が
+    // 次の通話の宣言を返してしまわないようにする。
+    @Volatile private var audioFocusRequest: AudioFocusRequest? = null
+    @Volatile private var audioFocusSeq: Long = 0
     private var subtitleJob: Job? = null
     @Volatile private var call: RealtimeCall? = null
     private val responses = linkedMapOf<String, String>()
@@ -79,6 +89,10 @@ class CallController(
         CharmRuntime.clearMicLevel()
         CharmRuntime.setHangupSeconds(0)
         CharmRuntime.setCall(CharmRuntime.CallPhase.CONNECTING, "通話をつないでるよ…")
+        // 6.7: 通話開始で音の優先権を宣言する。裏で再生中のプレイヤー
+        // (まるチューブ等) は一時停止し、通話終了で優先権を返すと再開する。
+        // 宣言に失敗しても通話自体はそのまま続ける。
+        val focusSeq = requestCallAudioFocus()
         EarconPlayer.playWakeChime()
         startSubtitleSubscription()
         job = scope.launch {
@@ -135,6 +149,9 @@ class CallController(
                     "通話でエラーが出たよ (${e.javaClass.simpleName})。もう一度タップしてみてね",
                 )
             } finally {
+                // 6.7: 正常終了・切断・エラー・キャンセルのどの経路でも
+                // 音の優先権を返す (返し忘れると裏の再生が止まったままになる)。
+                abandonCallAudioFocus(focusSeq)
                 subtitleJob?.cancel(); subtitleJob = null
                 CharmRuntime.clearMicLevel()
                 call = null
@@ -145,6 +162,75 @@ class CallController(
                 EarconPlayer.playEndChime()
             }
         }
+        // 6.7: コルーチンが開始前にキャンセルされる等で finally が
+        // 走らなかった場合の保険。返却は冪等で、二重に呼んでも問題ない。
+        job?.invokeOnCompletion { abandonCallAudioFocus(focusSeq) }
+    }
+
+    /**
+     * 6.7: 通話の音の優先権を宣言する。通話用 (VOICE_COMMUNICATION /
+     * SPEECH) で一時的に取る形 (GAIN_TRANSIENT) なので、裏の再生は
+     * 小さくなるのではなく一時停止し、返却で再開する。失敗しても
+     * 例外は外へ出さず、診断に状態だけ残して通話を続ける。
+     * @return この宣言の世代番号 (返却時に照合する)
+     */
+    private fun requestCallAudioFocus(): Long {
+        val seq = ++audioFocusSeq
+        runCatching {
+            val manager = context.getSystemService(AudioManager::class.java)
+                ?: error("AudioManagerなし")
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                .build()
+            val request = AudioFocusRequest.Builder(
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            )
+                .setAudioAttributes(attributes)
+                .setAcceptsDelayedFocusGain(false)
+                .setOnAudioFocusChangeListener({ change ->
+                    // 通話中に他へ優先権が移っても通話は切らない。
+                    // 状態だけ診断に残す。
+                    CharmRuntime.setCallAudioFocusDiag(when (change) {
+                        AudioManager.AUDIOFOCUS_GAIN -> "宣言中"
+                        AudioManager.AUDIOFOCUS_LOSS,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+                        AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                            "他へ移った (通話は継続)"
+                        else -> "変化あり ($change)"
+                    })
+                }, Handler(Looper.getMainLooper()))
+                .build()
+            audioFocusRequest = request
+            when (manager.requestAudioFocus(request)) {
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED ->
+                    CharmRuntime.setCallAudioFocusDiag("宣言中")
+                AudioManager.AUDIOFOCUS_REQUEST_DELAYED ->
+                    CharmRuntime.setCallAudioFocusDiag("宣言待ち")
+                else ->
+                    CharmRuntime.setCallAudioFocusDiag("宣言できなかった (通話は継続)")
+            }
+        }.onFailure {
+            audioFocusRequest = null
+            CharmRuntime.setCallAudioFocusDiag(
+                "宣言できなかった (${it.javaClass.simpleName}、通話は継続)")
+        }
+        return seq
+    }
+
+    /**
+     * 6.7: 音の優先権を返す。宣言していない・返却済み・世代が違う
+     * (次の通話が既に宣言済み) 場合は何もしない冪等な返却。
+     */
+    private fun abandonCallAudioFocus(seq: Long) {
+        if (seq != audioFocusSeq) return
+        val request = audioFocusRequest ?: return
+        audioFocusRequest = null
+        runCatching {
+            context.getSystemService(AudioManager::class.java)
+                ?.abandonAudioFocusRequest(request)
+        }
+        CharmRuntime.setCallAudioFocusDiag("返却済み")
     }
 
 

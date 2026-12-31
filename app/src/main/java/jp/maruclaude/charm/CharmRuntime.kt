@@ -39,6 +39,20 @@ object CharmRuntime {
         notifyListeners()
     }
     fun setCallPhase(phase: CallPhase) { if (inCall) { callPhase = phase; notifyListeners() } }
+
+    /**
+     * 実際のアプリ版 (versionName)。表示・診断・登録情報は固定文字列に
+     * せず必ずここから取る (6.7。固定文字列の更新漏れで診断が古い版を
+     * 表示し続けたため)。
+     */
+    fun appVersion(context: Context): String = runCatching {
+        @Suppress("DEPRECATION")
+        context.packageManager.getPackageInfo(context.packageName, 0).versionName
+    }.getOrNull()?.takeIf { it.isNotBlank() } ?: "不明"
+
+    /** 通話の音の優先権 (AudioFocus) の状態 (診断用、要点のみ)。 */
+    @Volatile var callAudioFocusDiag: String = "未宣言"; private set
+    fun setCallAudioFocusDiag(value: String) { callAudioFocusDiag = value }
     fun setTranscript(value: String) { transcript = value; notifyListeners() }
     fun setUserTranscript(value: String) { userTranscript = value; notifyListeners() }
     fun setSubtitleDiag(value: String) { subtitleDiag = value; notifyListeners() }
@@ -927,19 +941,21 @@ object CharmRuntime {
 
     fun storeDir(context: Context): File = File(context.noBackupFilesDir, "muse")
 
-    fun deviceDescription(store: GadgetStateStore): DeviceDescription {
+    fun deviceDescription(context: Context, store: GadgetStateStore): DeviceDescription {
         val identity = store.loadOrCreateIdentity()
         return DeviceDescription(
             nodeId = identity.nodeId,
             displayName = "まるチャーム",
-            version = "6.5",
+            version = appVersion(context),
             modelId = "libero-flip-maru-charm",
             modelName = "Libero Flip Maru Charm",
             guide = "Libero Flip の丸いサブディスプレイ (466x466) で動く試作ガジェットです。" +
                 "公式アバター同期による自分のアバター表示、丸画面タップでのリアルタイム音声/動画通話、カメラで見せながら質問を行います。" +
                 "調べ物や作業が終わったら display.card で丸画面に短いお知らせを出してください (空文字で消去)。" +
-                "音楽は media.play / media.pause / media.next / media.previous / media.now_playing で操作できます" +
-                " (再生中のプレイヤーがあるときだけ。プレイヤーの起動はできません)。" +
+                "音楽は media.play / media.pause / media.next / media.previous / media.now_playing / " +
+                "media.repeat で操作できます (再生中のプレイヤーがあるときだけ。" +
+                "プレイヤーの起動はできません)。「繰り返して」は media.repeat の mode=one、" +
+                "「全部繰り返して」は mode=all、「繰り返しやめて」は mode=off です。" +
                 "スマホのライト (背面フラッシュ) は torch.on で点灯、torch.off で消灯、" +
                 "torch.status で状態確認ができます。「ライト付けて」「懐中電灯を消して」のような" +
                 "頼まれ方をしたら、このコマンドを使ってください。カメラ使用中は失敗することがあります。" +

@@ -826,7 +826,7 @@ class LinkForegroundService : Service() {
             if (!isActive || stoppedByUser || generation != sessionGeneration) return@launch
             val service = GadgetService(
                 store = store,
-                device = CharmRuntime.deviceDescription(store),
+                device = CharmRuntime.deviceDescription(this@LinkForegroundService, store),
                 commands = {
                     CharmCommands.create(this@LinkForegroundService) {
                         // 4.5 call.hangup: 通話中なら音声コマンドで終了

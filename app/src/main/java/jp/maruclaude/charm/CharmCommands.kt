@@ -15,6 +15,7 @@ import android.media.session.MediaSessionManager
 import android.media.session.PlaybackState
 import android.net.Uri
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.VibrationEffect
@@ -170,7 +171,7 @@ object TorchController {
  * 入口ボタンを出さず、コマンドは失敗を返す。
  */
 object TubeLink {
-    private const val TUBE_PACKAGE = "jp.maruclaude.marutube"
+    const val TUBE_PACKAGE = "jp.maruclaude.marutube"
     private const val TUBE_ROUND_ACTIVITY = "jp.maruclaude.marutube.RoundActivity"
 
     fun isInstalled(context: Context): Boolean = runCatching {
@@ -264,6 +265,27 @@ object CharmCommands {
                 executeMedia(app, name)
             }
         }
+        // 繰り返し再生 (6.7)。「繰り返して」で1曲リピート。
+        val mediaRepeat = Command(
+            name = "media.repeat",
+            description = "再生中の音楽プレイヤーの繰り返し再生を設定します。" +
+                "「繰り返して」「この曲を繰り返して」と言われたら mode=one、" +
+                "「全部繰り返して」「全曲リピート」と言われたら mode=all、" +
+                "「繰り返しやめて」「リピート止めて」と言われたら mode=off " +
+                "を使ってください。modeを省略すると one (1曲繰り返し) です。" +
+                "再生中のプレイヤーが無い場合や、プレイヤーが繰り返しに" +
+                "対応していない場合は失敗します。プレイヤーの起動はできません。",
+            optional = mapOf(
+                "mode" to Parameter(
+                    JsonType.STRING,
+                    "\"one\" (1曲繰り返し) か \"all\" (全曲繰り返し) か " +
+                        "\"off\" (繰り返しなし)。省略時は one",
+                ),
+            ),
+            handler = { args ->
+                executeMediaRepeat(app, args.optString("mode"))
+            },
+        )
         // スマホのライト (2.3)。「ライト付けて」と言われたら torch.on。
         val torch = listOf(
             Command(
@@ -405,7 +427,7 @@ object CharmCommands {
             ),
         )
         TorchController.ensureCallback(app)
-        return listOf(displayCard) + media + torch + camera + call + game + tube
+        return listOf(displayCard) + media + mediaRepeat + torch + camera + call + game + tube
     }
 
     /**
@@ -556,7 +578,17 @@ object CharmCommands {
                 ComponentName(context, MediaAccessService::class.java)
             ) == true
 
-    private fun executeMedia(context: Context, name: String): JSONObject {
+    /**
+     * 操作対象のメディアセッションを選ぶ。既存の media.* は従来通り
+     * 先頭のセッション。media.repeat だけは、繰り返しの頼まれ方が
+     * まるチューブ再生の文脈であることが多いため、再生中 (または
+     * 読み込み中) のまるチューブのセッションを優先し、無ければ
+     * 再生中のセッション、それも無ければまるチューブ、最後に先頭。
+     */
+    private fun activeMediaController(
+        context: Context,
+        preferTube: Boolean,
+    ): android.media.session.MediaController {
         if (!hasMediaAccess(context)) {
             throw CommandFailure(
                 "permission_required",
@@ -566,20 +598,89 @@ object CharmCommands {
         }
         val manager = context.getSystemService(MediaSessionManager::class.java)
             ?: throw CommandFailure("unavailable", "media service unavailable")
-        val controller = try {
+        val sessions = try {
             manager.getActiveSessions(
                 ComponentName(context, MediaAccessService::class.java)
-            ).firstOrNull()
+            )
         } catch (_: SecurityException) {
             throw CommandFailure(
                 "permission_required",
                 "音楽連携には通知アクセスの許可が必要です。" +
                     "まるチャームのメイン画面「お知らせ・音楽連携」から許可してください",
             )
-        } ?: throw CommandFailure(
-            "no_active_media_session",
-            "再生中の音楽プレイヤーがありません。先にスマホで音楽を再生してください",
-        )
+        }
+        if (sessions.isEmpty()) {
+            throw CommandFailure(
+                "no_active_media_session",
+                "再生中の音楽プレイヤーがありません。先にスマホで音楽を再生してください",
+            )
+        }
+        if (!preferTube) return sessions.first()
+        fun playing(c: android.media.session.MediaController): Boolean =
+            c.playbackState?.state == PlaybackState.STATE_PLAYING ||
+                c.playbackState?.state == PlaybackState.STATE_BUFFERING
+        return sessions.firstOrNull {
+            it.packageName == TubeLink.TUBE_PACKAGE && playing(it)
+        } ?: sessions.firstOrNull { playing(it) }
+            ?: sessions.firstOrNull { it.packageName == TubeLink.TUBE_PACKAGE }
+            ?: sessions.first()
+    }
+
+    /**
+     * 繰り返し再生 (6.7)。mode 省略時は one。
+     * framework の MediaController には setRepeatMode が無いため、
+     * カスタムアクションで送る。まるチューブは専用アクション
+     * (extras の repeat_mode = "off"|"all"|"one") を PlaybackState の
+     * カスタムアクションとして公開しているのでそれを使い、それ以外の
+     * プレイヤーは互換ライブラリ方式 (ACTION_SET_REPEAT_MODE の
+     * アクションbit + 互換カスタムアクション、値は NONE=0/ONE=1/ALL=2)
+     * で送る。どちらにも対応していないプレイヤーは失敗を返す。
+     */
+    private fun executeMediaRepeat(context: Context, modeRaw: String): JSONObject {
+        val mode = modeRaw.trim().lowercase().ifEmpty { "one" }
+        // 互換ライブラリ PlaybackStateCompat の REPEAT_MODE_* 値
+        val repeatMode = when (mode) {
+            "one" -> 1
+            "all" -> 2
+            "off" -> 0
+            else -> throw CommandFailure(
+                "invalid",
+                "mode は one / all / off のどれかで指定してください",
+            )
+        }
+        val controller = activeMediaController(context, preferTube = true)
+        val state = controller.playbackState
+            ?: throw CommandFailure(
+                "unavailable", "プレイヤーの再生状態が分かりません")
+        val customActions = state.customActions.map { it.action }
+        val extras = Bundle().apply {
+            putString("repeat_mode", mode)
+            putInt("android.support.v4.media.session.action.ARGUMENT_REPEAT_MODE",
+                repeatMode)
+            putInt("android.support.v4.media.session.ARGUMENT_REPEAT_MODE",
+                repeatMode)
+        }
+        val tubeAction = "jp.maruclaude.marutube.action.SET_REPEAT_MODE"
+        val compatAction = "android.support.v4.media.session.action.SET_REPEAT_MODE"
+        when {
+            tubeAction in customActions ->
+                controller.transportControls.sendCustomAction(tubeAction, extras)
+            // 互換ライブラリ PlaybackStateCompat.ACTION_SET_REPEAT_MODE = 1<<18
+            state.actions and (1L shl 18) != 0L || compatAction in customActions ->
+                controller.transportControls.sendCustomAction(compatAction, extras)
+            else -> throw CommandFailure(
+                "unsupported",
+                "いまのプレイヤーは繰り返し再生の操作に対応していません",
+            )
+        }
+        return JSONObject()
+            .put("package", controller.packageName)
+            .put("repeat", mode)
+            .put("result", "sent")
+    }
+
+    private fun executeMedia(context: Context, name: String): JSONObject {
+        val controller = activeMediaController(context, preferTube = false)
         val state = controller.playbackState
         val payload = JSONObject().put("package", controller.packageName)
         if (name == "media.now_playing") {

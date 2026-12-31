@@ -1506,7 +1506,7 @@ class RoundCharmActivity : Activity() {
             val metrics = resources.displayMetrics
             val decor = window.decorView
             val text = buildString {
-                appendLine("まるチャーム診断 6.5")
+                appendLine("まるチャーム診断 ${CharmRuntime.appVersion(this@RoundCharmActivity)}")
                 appendLine("起動経路: $launchRoute")
                 appendLine("丸画面起動: ${CharmRuntime.roundLaunchDiag}")
                 appendLine("カメラ依頼: ${CharmRuntime.pendingLocalCameraDiag()}")
@@ -1534,7 +1534,8 @@ class RoundCharmActivity : Activity() {
                 appendLine("再接続キック: ${CharmRuntime.reconnectInfo}")
                 appendLine("接続遷移: ${CharmRuntime.connDiag()}")
                 appendLine("アバター: ${CharmRuntime.avatarStatus}")
-                appendLine("通話: ${CharmRuntime.callPhase} / ${CharmRuntime.callStatus}")
+                appendLine("通話: ${CharmRuntime.callPhase} / ${CharmRuntime.callStatus}" +
+                    " / 音の優先権: ${CharmRuntime.callAudioFocusDiag}")
                 appendLine("通話モード: ${if (CharmRuntime.videoModeEnabled(this@RoundCharmActivity)) "動画" else "音声"}" +
                     " / ライブ映像: ${CharmRuntime.liveVideoActive}" +
                     " ${CharmRuntime.liveVideoWidth}x${CharmRuntime.liveVideoHeight}")

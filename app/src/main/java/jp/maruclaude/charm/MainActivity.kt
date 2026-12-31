@@ -205,7 +205,7 @@ class MainActivity : Activity() {
             setOnClickListener { action() }
         }
 
-        root.addView(label("まるチャーム 6.5", 24f))
+        root.addView(label("まるチャーム ${CharmRuntime.appVersion(this)}", 24f))
         root.addView(label(
             "丸画面とL字で、ミューズと話したり遊んだりできるよ。説明はタップで開くよ。",
             14f,
@@ -773,14 +773,15 @@ class MainActivity : Activity() {
         fun copyDiagnostics(detailed: Boolean) {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
             val text = buildString {
-                appendLine("まるチャーム診断 6.5" +
+                appendLine("まるチャーム診断 ${CharmRuntime.appVersion(this@MainActivity)}" +
                     if (detailed) " (詳細)" else " (要点)")
                 appendLine("接続: ${CharmRuntime.connState} / ${CharmRuntime.status}" +
                     // 5.4: 回復条件が分かるよう要点にも再接続の経緯を出す
                     " / 再接続: ${CharmRuntime.reconnectInfo}" +
                     " / 遷移: ${CharmRuntime.connDiag()}")
                 appendLine("アバター: ${CharmRuntime.avatarStatus}" +
-                    " / 通話: ${CharmRuntime.callPhase} ${CharmRuntime.callStatus}")
+                    " / 通話: ${CharmRuntime.callPhase} ${CharmRuntime.callStatus}" +
+                    " / 音の優先権: ${CharmRuntime.callAudioFocusDiag}")
                 if (detailed) {
                     appendLine("写真送信: ${CharmRuntime.photoDiag}" +
                         " / 字幕購読: ${CharmRuntime.subtitleDiag}")
