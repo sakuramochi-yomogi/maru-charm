@@ -14,6 +14,10 @@
          検出時にロック画面へ丸画面を出すためのフルスクリーン通知 -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
     <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT" />
+    <!-- まるチューブ連携 (6.6): 相手が入っているか確認するため -->
+    <queries>
+        <package android:name="jp.maruclaude.marutube" />
+    </queries>
     <application
         android:label="まるチャーム"
         android:icon="@mipmap/ic_launcher"

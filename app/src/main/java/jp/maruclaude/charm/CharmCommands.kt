@@ -163,6 +163,52 @@ object TorchController {
  * echo-muse の display.card と MediaControls を丸画面向けに移植したもの。
  * お知らせの本文はログに出さない。
  */
+/**
+ * まるチューブ連携 (6.6): 別アプリ「まるチューブ」の丸画面を明示Intentで開く。
+ * 共有するのは宛名 (パッケージ名+画面名) と extras の項目名という約束だけ。
+ * コードやデータは混ぜない (ライセンス分離)。相手が入っていない端末では
+ * 入口ボタンを出さず、コマンドは失敗を返す。
+ */
+object TubeLink {
+    private const val TUBE_PACKAGE = "jp.maruclaude.marutube"
+    private const val TUBE_ROUND_ACTIVITY = "jp.maruclaude.marutube.RoundActivity"
+
+    fun isInstalled(context: Context): Boolean = runCatching {
+        context.packageManager.getPackageInfo(TUBE_PACKAGE, 0)
+        true
+    }.getOrDefault(false)
+
+    /**
+     * チューブ丸画面を開く。queryが無ければホーム、あれば検索。
+     * autoplay=trueなら検索結果の1件目をすぐ再生 (mode=musicは音声のみ)。
+     * @return 開けたらtrue
+     */
+    fun open(
+        context: Context,
+        query: String? = null,
+        mode: String? = null,
+        autoplay: Boolean = false,
+    ): Boolean {
+        if (!isInstalled(context)) return false
+        val intent = Intent().apply {
+            component = ComponentName(TUBE_PACKAGE, TUBE_ROUND_ACTIVITY)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra("source", "charm")
+            if (!query.isNullOrBlank()) putExtra("query", query.take(200))
+            if (mode == "video" || mode == "music") putExtra("mode", mode)
+            putExtra("autoplay", autoplay)
+        }
+        val options = RoundCharmActivity.roundLaunchOptions()
+        return runCatching {
+            context.startActivity(intent, options.toBundle())
+            true
+        }.getOrElse {
+            runCatching { context.startActivity(intent); true }
+                .getOrDefault(false)
+        }
+    }
+}
+
 object CharmCommands {
     private const val ROUND_DISPLAY_ID = 2
 
@@ -286,8 +332,80 @@ object CharmCommands {
                     .put("state", CharmRuntime.othelloState)
             },
         )
+        // まるチューブ連携 (6.6)。「〇〇の曲かけて」「〇〇見せて」で
+        // 別アプリ「まるチューブ」の丸画面を開いて再生/検索する。
+        val tubeParams = mapOf(
+            "query" to Parameter(
+                JsonType.STRING,
+                "検索ワード (曲名・アーティスト名・動画の題名など、200文字まで)",
+            ),
+        )
+        val tubeModeParam = mapOf(
+            "mode" to Parameter(
+                JsonType.STRING,
+                "\"music\" (曲・音声のみ) か \"video\" (動画)。省略時は文脈で判断して指定してください",
+            ),
+        )
+        fun tubeCommand(
+            name: String,
+            description: String,
+            autoplay: Boolean,
+        ) = Command(
+            name = name,
+            description = description,
+            required = tubeParams,
+            optional = tubeModeParam,
+            handler = { args ->
+                val query = sanitize(args.optString("query")).trim().take(200)
+                if (query.isEmpty()) {
+                    throw CommandFailure("invalid", "検索ワードが空です")
+                }
+                val mode = args.optString("mode")
+                    .takeIf { it == "video" || it == "music" }
+                if (!TubeLink.isInstalled(app)) {
+                    throw CommandFailure(
+                        "unavailable",
+                        "まるチューブがこの端末に入っていません",
+                    )
+                }
+                val opened = TubeLink.open(app, query, mode, autoplay)
+                if (!opened) {
+                    throw CommandFailure(
+                        "unavailable", "まるチューブを開けませんでした")
+                }
+                JSONObject()
+                    .put("opened", true)
+                    .put("query", query)
+                    .put("mode", mode ?: "video")
+                    .put("autoplay", autoplay)
+            },
+        )
+        val tube = listOf(
+            tubeCommand(
+                name = "tube.play",
+                description = "まるチューブ (丸画面の動画・音楽プレイヤー) で" +
+                    "検索して1件目をすぐ再生します。" +
+                    "「〇〇の曲かけて」「〇〇流して」「〇〇の動画見せて」と" +
+                    "頼まれたら使ってください。曲なら mode=\"music\" " +
+                    "(音声のみ再生)、動画なら mode=\"video\" を指定します。" +
+                    "かけたら、短く一言だけ返事して call.hangup で通話を" +
+                    "終えてください (曲と会話の音が重ならないように)。",
+                autoplay = true,
+            ),
+            tubeCommand(
+                name = "tube.search",
+                description = "まるチューブ (丸画面の動画・音楽プレイヤー) で" +
+                    "検索して候補一覧を表示します (再生はしません)。" +
+                    "「〇〇の動画ある？」のように候補を見せたいときや、" +
+                    "どれを再生するか選んでもらいたいときに使ってください。" +
+                    "曲の候補なら mode=\"music\"、動画なら mode=\"video\"。" +
+                    "表示したら短く一言だけ返事して call.hangup で通話を" +
+                    "終えてください。",
+                autoplay = false,
+            ),
+        )
         TorchController.ensureCallback(app)
-        return listOf(displayCard) + media + torch + camera + call + game
+        return listOf(displayCard) + media + torch + camera + call + game + tube
     }
 
     /**

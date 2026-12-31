@@ -179,6 +179,7 @@ class RoundCharmActivity : Activity() {
     private lateinit var noticeView: TextView
     private lateinit var backButton: TextView
     private lateinit var torchButton: TextView
+    private lateinit var tubeButton: TextView
     private lateinit var retryButton: TextView
     private lateinit var heardView: TextView
     private lateinit var micView: TextView
@@ -247,7 +248,7 @@ class RoundCharmActivity : Activity() {
             !CharmRuntime.photoBusy && !CharmRuntime.photoFailed &&
             CharmRuntime.photoReply.isEmpty()) {
             val onButton = event.actionMasked == MotionEvent.ACTION_DOWN &&
-                listOf(backButton, torchButton, retryButton).any { btn ->
+                listOf(backButton, torchButton, tubeButton, retryButton).any { btn ->
                     btn.visibility == View.VISIBLE &&
                         event.x >= btn.left && event.x <= btn.right &&
                         event.y >= btn.top && event.y <= btn.bottom
@@ -669,6 +670,37 @@ class RoundCharmActivity : Activity() {
         }
         root.addView(torchButton)
 
+        // まるチューブ入口 (6.6)。待機画面だけ、ライトボタンの下に小さく出す。
+        // 相手アプリが入っていない端末では出さない。通話中・カメラ中は隠す
+        // (表示切替は refresh 側)。
+        tubeButton = TextView(this).apply {
+            text = "まるチューブ"
+            textSize = 14f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(26, 10, 26, 10)
+            background = GradientDrawable().apply {
+                setColor(Color.argb(160, 0, 0, 0))
+                cornerRadius = 40f
+                setStroke(3, Color.WHITE)
+            }
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL,
+            ).apply { topMargin = 96 }
+            visibility = View.GONE
+            setOnClickListener {
+                vibrateShort()
+                if (!TubeLink.open(this@RoundCharmActivity)) {
+                    // 失敗しても短いお知らせだけ。通話・登録には影響させない
+                    CharmRuntime.setNotice("まるチューブを開けなかったよ")
+                    refresh()
+                }
+            }
+        }
+        root.addView(tubeButton)
+
         // 写真送信の再試行ボタン (失敗時のみ)
         retryButton = TextView(this).apply {
             text = "もう一度送る"
@@ -882,6 +914,13 @@ class RoundCharmActivity : Activity() {
                 torchButton.setTextColor(
                     if (torchOn) Color.rgb(255, 220, 90) else Color.WHITE)
                 torchButton.visibility = if (photoUi) View.GONE else View.VISIBLE
+            }
+            if (::tubeButton.isInitialized) {
+                // 待機中だけ表示 (通話中・カメラ/写真UI中は隠す)。
+                // 相手が入っていない端末では常に出さない。
+                tubeButton.visibility =
+                    if (!photoUi && !CharmRuntime.inCall &&
+                        TubeLink.isInstalled(this)) View.VISIBLE else View.GONE
             }
             retryButton.visibility =
                 if (CharmRuntime.photoFailed && !CharmRuntime.photoBusy)
