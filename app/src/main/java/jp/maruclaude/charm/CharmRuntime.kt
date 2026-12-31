@@ -865,6 +865,16 @@ object CharmRuntime {
     @Volatile var status: String = "未接続"; private set
     @Volatile var avatarStatus: String = "アバター未同期"; private set
     @Volatile var avatarAssets: AvatarAssets = AvatarAssets(); private set
+    /** 6.9: identity の video_variants キー一覧 (診断用、キー名のみ)。未取得は null。 */
+    @Volatile var avatarVariantKeys: List<String>? = null; private set
+    /** 6.9: 追加状態クリップ (playing_music 等) kind -> file。 */
+    @Volatile var extraAvatarClips: Map<String, File> = emptyMap(); private set
+
+    fun setExtraAvatar(keys: List<String>?, clips: Map<String, File>) {
+        if (keys != null) avatarVariantKeys = keys
+        extraAvatarClips = clips
+        notifyListeners()
+    }
     @Volatile var gadgetService: GadgetService? = null
     /** 直近の再接続キックの理由 (診断用。本文・トークンは含めない)。 */
     @Volatile var reconnectInfo: String = "まだないよ"; private set
@@ -991,6 +1001,8 @@ object CharmRuntime {
         if (ownerKey.isBlank()) return
         val (_, cached) = AvatarSync.reconcileAndLoadCache(storeDir(context)) { ownerKey }
         if (cached.hasAnyMedia) setAvatarAssets(cached)
+        val extra = ExtraAvatarSync.loadCached(storeDir(context), ownerKey)
+        if (extra.isNotEmpty()) setExtraAvatar(null, extra)
     }
 
     @Volatile private var lastEnsureAtMs: Long = 0

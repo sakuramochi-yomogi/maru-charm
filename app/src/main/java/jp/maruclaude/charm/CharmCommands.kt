@@ -571,6 +571,33 @@ object CharmCommands {
     private const val CAMERA_CHANNEL = "camera-open"
     private const val CAMERA_NOTIFICATION_ID = 4206
 
+    @Volatile private var musicPlayingCacheAtMs = 0L
+    @Volatile private var musicPlayingCache = false
+
+    /**
+     * 6.9: どこかのプレイヤーで音楽が再生中か (playing_music 表示用)。
+     * 通知アクセスが無い場合は false。丸画面の1秒見張りから呼ばれるため
+     * 2秒キャッシュする。自アプリのセッションは数えない。
+     */
+    fun isMusicPlaying(context: Context): Boolean {
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (now - musicPlayingCacheAtMs < 2_000) return musicPlayingCache
+        musicPlayingCacheAtMs = now
+        musicPlayingCache = runCatching {
+            if (!hasMediaAccess(context)) return@runCatching false
+            val manager = context.getSystemService(MediaSessionManager::class.java)
+                ?: return@runCatching false
+            manager.getActiveSessions(
+                ComponentName(context, MediaAccessService::class.java)
+            ).any { c ->
+                c.packageName != context.packageName &&
+                    (c.playbackState?.state == PlaybackState.STATE_PLAYING ||
+                        c.playbackState?.state == PlaybackState.STATE_BUFFERING)
+            }
+        }.getOrDefault(false)
+        return musicPlayingCache
+    }
+
     /** 通知アクセス (音楽連携の許可) が有効か。 */
     fun hasMediaAccess(context: Context): Boolean =
         context.getSystemService(NotificationManager::class.java)

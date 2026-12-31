@@ -1065,6 +1065,18 @@ class LinkForegroundService : Service() {
                             "アバター同期でエラー (${e.javaClass.simpleName})。「アバター再同期」を試してね"
                         )
                     }
+                    // 6.9: 追加状態 (playing_music 等) の種類一覧と取得。
+                    // 失敗しても既存表示には影響させない。
+                    runCatching {
+                        val extra = ExtraAvatarSync.sync(
+                            session,
+                            CharmRuntime.storeDir(this@LinkForegroundService),
+                            pairing.pairingId,
+                        )
+                        if (store.loadPairing()?.pairingId == pairing.pairingId) {
+                            CharmRuntime.setExtraAvatar(extra.variantKeys, extra.clips)
+                        }
+                    }
                     delay(AVATAR_RESYNC_MS)
                 } else {
                     delay(3_000)
