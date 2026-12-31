@@ -211,6 +211,11 @@ class RoundCharmActivity : Activity() {
     private var ttsReady = false
     private var lastSpokenReply = ""
     private var resumed = false
+    // 6.8: 前面復帰直後にシステムが一時的にバーを出すことがあるため、
+    // 少し遅らせてもう一度隠すための予約。前面のときだけ実行する。
+    private val hideSystemBarsAgain = Runnable {
+        if (resumed && !isFinishing && !isDestroyed) hideSystemBars()
+    }
     private var faceDownRegistered = false
 
     // --- アバターの動き (2.7 加速度センサー) ---
@@ -1650,6 +1655,13 @@ class RoundCharmActivity : Activity() {
      * バーが再表示されることがあるので、フォーカス取得時とonResumeでも呼ぶ。
      */
     private fun hideSystemBars() {
+        // 6.8: 透明バーの背後にシステムが付ける暗い影 (scrim) を消す。
+        // 別アプリ (まるチューブ) から前面へ戻った直後に、丸画面上部の
+        // 通知領域が暗い帯として残る実機報告への対策。
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        window.isStatusBarContrastEnforced = false
+        window.isNavigationBarContrastEnforced = false
         runCatching {
             window.insetsController?.let { controller ->
                 controller.systemBarsBehavior =
@@ -1665,6 +1677,18 @@ class RoundCharmActivity : Activity() {
                 View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
                 View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
                 View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+    }
+
+    /**
+     * 6.8: 前面復帰の直後は、hideSystemBars() の後にシステムがバーを
+     * 一時的に出し直すことがある (別アプリからの移動で上部が暗くなった
+     * 実機報告)。300ms / 800ms 後にもう一度隠す。実行は前面のときだけ
+     * (hideSystemBarsAgain 側で判定)。表示状態そのものには触らない。
+     */
+    private fun scheduleHideSystemBarsAgain() {
+        mainHandler.removeCallbacks(hideSystemBarsAgain)
+        mainHandler.postDelayed(hideSystemBarsAgain, 300)
+        mainHandler.postDelayed(hideSystemBarsAgain, 800)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -1700,6 +1724,7 @@ class RoundCharmActivity : Activity() {
         updateFaceDownRegistration()
         updateMotionRegistration()
         hideSystemBars()
+        scheduleHideSystemBarsAgain()
         // onPauseで外したライブ映像Surfaceを付け直す
         if (::liveVideoView.isInitialized) {
             liveVideoView.surfaceTexture?.let { st ->
@@ -1737,6 +1762,7 @@ class RoundCharmActivity : Activity() {
         // 5.7: 既存タスクへ届いたときもウィンドウ状態を戻す
         applyRoundWindow()
         hideSystemBars()
+        scheduleHideSystemBarsAgain()
         CharmRuntime.setRoundLaunchDiag(
             "丸画面へ新しい起動が届いた (経路=$launchRoute" +
                 " / 前面=$resumed / displayId=${display?.displayId})")
@@ -2852,6 +2878,7 @@ class RoundCharmActivity : Activity() {
 
     override fun onPause() {
         resumed = false
+        mainHandler.removeCallbacks(hideSystemBarsAgain)
         CharmRuntime.setRoundResumed(false)
         // 5.7: 時計へ戻されたのか切り分けられるよう残す
         CharmRuntime.setRoundLaunchDiag(
