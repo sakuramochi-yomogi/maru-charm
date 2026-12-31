@@ -867,13 +867,49 @@ object CharmRuntime {
     @Volatile var avatarAssets: AvatarAssets = AvatarAssets(); private set
     /** 6.9: identity の video_variants キー一覧 (診断用、キー名のみ)。未取得は null。 */
     @Volatile var avatarVariantKeys: List<String>? = null; private set
-    /** 6.9: 追加状態クリップ (playing_music 等) kind -> file。 */
+    /** 6.10: 全種類の動画 kind -> file (playing_music 等、表示割当は後付け用)。 */
     @Volatile var extraAvatarClips: Map<String, File> = emptyMap(); private set
+    /** 6.10: 静止画系のキー一覧と取得済み kind -> file。 */
+    @Volatile var avatarStillKeys: List<String>? = null; private set
+    @Volatile var extraAvatarStills: Map<String, File> = emptyMap(); private set
+    /** 6.10: 含まれていたが取得できなかった種類 (診断用)。 */
+    @Volatile var extraAvatarUnavailable: List<String> = emptyList(); private set
 
-    fun setExtraAvatar(keys: List<String>?, clips: Map<String, File>) {
-        if (keys != null) avatarVariantKeys = keys
-        extraAvatarClips = clips
+    fun setExtraAvatar(result: ExtraAvatarSync.Result) {
+        if (result.variantKeys != null) avatarVariantKeys = result.variantKeys
+        if (result.stillKeys != null) avatarStillKeys = result.stillKeys
+        extraAvatarClips = result.clips
+        extraAvatarStills = result.stills
+        extraAvatarUnavailable = result.unavailable
         notifyListeners()
+    }
+
+    /** 診断用の種類一覧1行 (キー名のみ、長すぎる場合は省略)。 */
+    fun extraAvatarDiag(): String {
+        fun fmt(items: List<String>): String {
+            if (items.isEmpty()) return "なし"
+            val joined = items.joinToString(", ")
+            if (joined.length <= 220) return joined
+            var out = ""
+            var shown = 0
+            for (item in items) {
+                val next = if (out.isEmpty()) item else "$out, $item"
+                if (next.length > 200) break
+                out = next; shown++
+            }
+            return "$out …他${items.size - shown}件"
+        }
+        val base = "アバター動画の種類: " +
+            (avatarVariantKeys?.let { fmt(it) } ?: "未取得") +
+            " / 追加取得済み: " + fmt(extraAvatarClips.keys.sorted())
+        val still = if (avatarStillKeys.isNullOrEmpty() &&
+            extraAvatarStills.isEmpty()
+        ) "" else " / 静止画の種類: " +
+            (avatarStillKeys?.let { fmt(it) } ?: "未取得") +
+            " / 静止画取得済み: " + fmt(extraAvatarStills.keys.sorted())
+        val unavail = if (extraAvatarUnavailable.isEmpty()) ""
+            else " / 未取得: " + fmt(extraAvatarUnavailable)
+        return base + still + unavail
     }
     @Volatile var gadgetService: GadgetService? = null
     /** 直近の再接続キックの理由 (診断用。本文・トークンは含めない)。 */
@@ -1002,7 +1038,9 @@ object CharmRuntime {
         val (_, cached) = AvatarSync.reconcileAndLoadCache(storeDir(context)) { ownerKey }
         if (cached.hasAnyMedia) setAvatarAssets(cached)
         val extra = ExtraAvatarSync.loadCached(storeDir(context), ownerKey)
-        if (extra.isNotEmpty()) setExtraAvatar(null, extra)
+        if (extra.clips.isNotEmpty() || extra.stills.isNotEmpty()) {
+            setExtraAvatar(extra)
+        }
     }
 
     @Volatile private var lastEnsureAtMs: Long = 0

@@ -1548,14 +1548,7 @@ class RoundCharmActivity : Activity() {
                 appendLine("再接続キック: ${CharmRuntime.reconnectInfo}")
                 appendLine("接続遷移: ${CharmRuntime.connDiag()}")
                 appendLine("アバター: ${CharmRuntime.avatarStatus}")
-                appendLine(
-                    "アバター動画の種類: " +
-                        (CharmRuntime.avatarVariantKeys?.joinToString(", ")
-                            ?: "未取得") +
-                        " / 追加取得済み: " +
-                        CharmRuntime.extraAvatarClips.keys.sorted()
-                            .joinToString(", ").ifEmpty { "なし" }
-                )
+                appendLine(CharmRuntime.extraAvatarDiag())
                 appendLine("通話: ${CharmRuntime.callPhase} / ${CharmRuntime.callStatus}" +
                     " / 音の優先権: ${CharmRuntime.callAudioFocusDiag}")
                 appendLine("通話モード: ${if (CharmRuntime.videoModeEnabled(this@RoundCharmActivity)) "動画" else "音声"}" +

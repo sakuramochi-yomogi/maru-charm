@@ -782,14 +782,7 @@ class MainActivity : Activity() {
                 appendLine("アバター: ${CharmRuntime.avatarStatus}" +
                     " / 通話: ${CharmRuntime.callPhase} ${CharmRuntime.callStatus}" +
                     " / 音の優先権: ${CharmRuntime.callAudioFocusDiag}")
-                appendLine(
-                    "アバター動画の種類: " +
-                        (CharmRuntime.avatarVariantKeys?.joinToString(", ")
-                            ?: "未取得") +
-                        " / 追加取得済み: " +
-                        CharmRuntime.extraAvatarClips.keys.sorted()
-                            .joinToString(", ").ifEmpty { "なし" }
-                )
+                appendLine(CharmRuntime.extraAvatarDiag())
                 if (detailed) {
                     appendLine("写真送信: ${CharmRuntime.photoDiag}" +
                         " / 字幕購読: ${CharmRuntime.subtitleDiag}")
