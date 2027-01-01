@@ -15,6 +15,7 @@ import jp.nuits.muse.protocol.AvatarSync
 import jp.nuits.muse.protocol.DeviceDescription
 import jp.nuits.muse.protocol.GadgetService
 import jp.nuits.muse.protocol.GadgetStateStore
+import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -909,7 +910,8 @@ object CharmRuntime {
             " / 静止画取得済み: " + fmt(extraAvatarStills.keys.sorted())
         val unavail = if (extraAvatarUnavailable.isEmpty()) ""
             else " / 未取得: " + fmt(extraAvatarUnavailable)
-        return base + still + unavail
+        return base + still + unavail +
+            "\n申告capabilities: " + declaredCapabilities.joinToString(", ")
     }
     @Volatile var gadgetService: GadgetService? = null
     /** 直近の再接続キックの理由 (診断用。本文・トークンは含めない)。 */
@@ -987,6 +989,15 @@ object CharmRuntime {
 
     fun storeDir(context: Context): File = File(context.noBackupFilesDir, "muse")
 
+    /**
+     * 6.11 実験: device.guide の capabilities で申告するキー一覧。
+     * 公式の追加アバター状態 (playing_music 等) は対応デバイス向けと
+     * されるが、ガジェット側の申告経路は未確認のため、既存形式
+     * (JSONObject の真偽値マップ) で avatar_extra_states を申告し、
+     * サーバーが生成条件に使うか実機診断で確認する。
+     */
+    val declaredCapabilities: List<String> = listOf("avatar_extra_states")
+
     fun deviceDescription(context: Context, store: GadgetStateStore): DeviceDescription {
         val identity = store.loadOrCreateIdentity()
         return DeviceDescription(
@@ -1027,6 +1038,9 @@ object CharmRuntime {
                 "たびに盤面は変わるので、前に読んだ盤面を使い回さない" +
                 "でください。子供に声をかけるときは、game.state の" +
                 "要約 (直近手・石数・手番) をもとに話してください。",
+            capabilities = JSONObject().apply {
+                declaredCapabilities.forEach { put(it, true) }
+            },
         )
     }
 
