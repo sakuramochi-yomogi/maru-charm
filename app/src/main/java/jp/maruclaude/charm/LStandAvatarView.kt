@@ -103,7 +103,8 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         scaleType = ImageView.ScaleType.CENTER_CROP
         visibility = GONE
     }
-    private val ringView = StatusRingView(context)
+    // 6.14: 共通リング (L字は角丸四角)。通話中だけ状態連動で動く
+    private val ringView = StatusRingView(context, roundedRect = true)
     private val fallEffectView = FallEffectView(context).apply {
         visibility = INVISIBLE
         isClickable = false
@@ -208,6 +209,11 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
     private var fallStartedAtMs = 0L
     private var fallDirection = 1f
     private var lastMotionFrameAtMs = 0L
+    // 6.14: スプリング反応・省電力フレーム間隔・通話開始検出
+    private var springStartedAtMs = 0L
+    private var frameIntervalMs = 16L
+    private var lastWakeTiltX = 0f
+    private var wasInCall = false
 
     private val motionListener = object : SensorEventListener {
         override fun onSensorChanged(event: SensorEvent) {
@@ -225,6 +231,11 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             gravityY += alpha * (y - gravityY)
             gravityZ += alpha * (z - gravityZ)
             tiltX = gravityX
+            // 6.14: 傾きが変わったら省電力間引きから即復帰
+            if (kotlin.math.abs(tiltX - lastWakeTiltX) > 0.35f) {
+                lastWakeTiltX = tiltX
+                wakeMotionFrame()
+            }
             val shake = kotlin.math.sqrt(
                 linearX * linearX + linearY * linearY + linearZ * linearZ)
             val threshold = when (CharmRuntime.motionStrength(context)) {
@@ -234,6 +245,7 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             if (shake > threshold && active && !CharmRuntime.inCall &&
                 !cameraOpen && now - fallStartedAtMs > 2600) {
                 fallStartedAtMs = now
+                wakeMotionFrame()
                 fallDirection = when {
                     kotlin.math.abs(linearX) > 3f ->
                         if (linearX > 0) 1f else -1f
@@ -248,9 +260,26 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
     private val motionFrame = object : Runnable {
         override fun run() {
             if (!motionFrameRunning) return
-            stepMotion()
-            mainHandler.postDelayed(this, 16)
+            // 6.14: 動きが無いときは間隔を落として省電力にする
+            frameIntervalMs = stepMotion()
+            mainHandler.postDelayed(this, frameIntervalMs)
         }
+    }
+
+    /** 省電力間引き中でも次のフレームをすぐ回す。 */
+    private fun wakeMotionFrame() {
+        if (!motionFrameRunning) return
+        if (frameIntervalMs <= 16L) return
+        frameIntervalMs = 16L
+        mainHandler.removeCallbacks(motionFrame)
+        mainHandler.post(motionFrame)
+    }
+
+    /** 6.14: スプリング反応を開始する (動き設定OFFでは何もしない)。 */
+    private fun triggerSpring() {
+        if (!CharmRuntime.motionEnabled(context)) return
+        springStartedAtMs = System.currentTimeMillis()
+        wakeMotionFrame()
     }
 
     // --- カメラ (ローカル保存) ---
@@ -442,6 +471,9 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
      * カメラ中は無効。ジェスチャ成立時だけタッチを消費する。
      */
     override fun onTouchEvent(event: MotionEvent): Boolean {
+        // 6.14: 省電力で間引いていてもタッチで即復帰
+        if (event.actionMasked == MotionEvent.ACTION_DOWN ||
+            event.actionMasked == MotionEvent.ACTION_MOVE) wakeMotionFrame()
         if (!active || cameraOpen || !CharmRuntime.petTouchEnabled(context)) {
             return super.onTouchEvent(event)
         }
@@ -575,6 +607,8 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             " 状態文言=${vis(statusView)}" +
             " surface=$surfaceReady prepared=$playerPrepared" +
             " playing=$playing" +
+            " フレーム=${frameIntervalMs}ms" +
+            (if (frameIntervalMs > 16L) "(省電力)" else "") +
             " 撫で=${if (CharmRuntime.petTouchEnabled(context)) "ON" else "OFF"}" +
             "(${petTracker.petCount}回/引っ張り${petTracker.pullCount}回)" +
             " エラー=${lastError ?: "なし"}"
@@ -584,7 +618,14 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         ringView.state = CharmRuntime.connState
         ringView.callPhase = CharmRuntime.callPhase
         ringView.hangupSeconds = CharmRuntime.hangupSeconds
+        // 6.14: リングの状態連動アニメーション用
+        ringView.motionEnabled = CharmRuntime.motionEnabled(context)
+        ringView.micLevel = CharmRuntime.micLevel
         ringView.invalidate()
+        // 6.14: 通話開始の瞬間に弾む
+        val inCallNow = CharmRuntime.inCall
+        if (!wasInCall && inCallNow) triggerSpring()
+        wasInCall = inCallNow
 
         val userText = CharmRuntime.userTranscript.trim()
         val museText = CharmRuntime.transcript.trim()
@@ -1081,6 +1122,7 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
     private fun resetMotionTransform() {
         motionPosX = 0f; motionVelX = 0f; bounceAmp = 0f
         fallStartedAtMs = 0L
+        springStartedAtMs = 0L
         motionContainer.translationX = 0f
         motionContainer.translationY = 0f
         motionContainer.rotation = 0f
@@ -1091,7 +1133,8 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         petEffectView.clear()
     }
 
-    private fun stepMotion() {
+    /** 1フレーム進め、次フレームまでの間隔(ms)を返す (6.14省電力)。 */
+    private fun stepMotion(): Long {
         val now = System.currentTimeMillis()
         val dt = ((now - lastMotionFrameAtMs) / 1000f).coerceIn(0.008f, 0.05f)
         lastMotionFrameAtMs = now
@@ -1186,9 +1229,20 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             petTracker.pullY * petFactor +
             petTracker.hopY(now, scale) * (petFactor / 0.55f).coerceAtMost(1f)
         motionContainer.rotation = rotation + pullTilt
-        motionContainer.scaleX = fallFit * petStretch
+        // 6.14: スプリング反応と静止画呼吸を合成する。
+        // 呼吸は静止画が見えているときだけ (動画再生中は入れない)。
+        val motionOn = CharmRuntime.motionEnabled(context)
+        val spring = if (motionOn)
+            SpringMotion.scale(springStartedAtMs, now) else 1f
+        val stillShowing = stillView.visibility == VISIBLE &&
+            videoView.alpha == 0f
+        val breathX = if (motionOn && stillShowing)
+            SpringMotion.breathScaleX(now) else 1f
+        val breathY = if (motionOn && stillShowing)
+            SpringMotion.breathScaleY(now) else 1f
+        motionContainer.scaleX = fallFit * petStretch * spring * breathX
         motionContainer.scaleY = squashY * fallFit *
-            (2f - petStretch).coerceAtLeast(0.9f)
+            (2f - petStretch).coerceAtLeast(0.9f) * spring * breathY
         // 転倒エフェクト (案A): 顔には重ねず頭上・周囲へ星/汗/衝撃線
         val effectAlpha = if (!CharmRuntime.fallEffectEnabled(context) ||
             fallT >= 1f) 0f
@@ -1222,6 +1276,20 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             elapsedMs = if (fallStartedAtMs == 0L) 0L else now - fallStartedAtMs,
             unitPx = scale,
         )
+        // 6.14: 何か動いている間は通常頻度、静止画呼吸だけなら
+        // 低頻度、それ以外は大きく間引く。復帰は wakeMotionFrame()。
+        val petActive = petTracker.consumed ||
+            kotlin.math.abs(petTracker.pullX) > 0.5f ||
+            kotlin.math.abs(petTracker.pullY) > 0.5f ||
+            petTracker.hopY(now, scale) != 0f
+        val moving = kotlin.math.abs(targetX - motionPosX) > 0.6f ||
+            bounceAmp > 0.03f || fallT < 1f || petActive ||
+            SpringMotion.active(springStartedAtMs, now)
+        return when {
+            moving -> 16L
+            motionOn && stillShowing -> 100L
+            else -> 500L
+        }
     }
 
     // --- カメラ (ローカル保存) ---
@@ -1602,56 +1670,6 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         cameraHandler = null
     }
 
-    /** 外周ステータスリング。接続・通話状態で色が変わる (丸画面と同じ)。 */
-    private class StatusRingView(context: Context) : View(context) {
-        var state: CharmRuntime.ConnState = CharmRuntime.ConnState.DISCONNECTED
-        var callPhase: CharmRuntime.CallPhase = CharmRuntime.CallPhase.IDLE
-        var hangupSeconds: Int = 0
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            paint.color = when (callPhase) {
-                CharmRuntime.CallPhase.CONNECTING -> Color.rgb(52, 152, 219)
-                CharmRuntime.CallPhase.LISTENING -> Color.rgb(0, 206, 201)
-                CharmRuntime.CallPhase.THINKING -> Color.rgb(155, 89, 182)
-                CharmRuntime.CallPhase.SPEAKING -> Color.rgb(46, 204, 113)
-                CharmRuntime.CallPhase.IDLE -> when (state) {
-                    CharmRuntime.ConnState.CONNECTED -> Color.rgb(46, 204, 113)
-                    CharmRuntime.ConnState.CONNECTING -> Color.rgb(52, 152, 219)
-                    CharmRuntime.ConnState.DISCONNECTED -> Color.rgb(243, 156, 18)
-                    CharmRuntime.ConnState.ERROR -> Color.rgb(231, 76, 60)
-                    CharmRuntime.ConnState.UNPAIRED -> Color.GRAY
-                    CharmRuntime.ConnState.STOPPED -> Color.DKGRAY
-                }
-            }
-            // リングは四角表示に合わせて角丸四角の枠にする (4.0)
-            val size = minOf(width, height).toFloat()
-            paint.strokeWidth = (size * 10f / 466f).coerceAtLeast(4f)
-            val inset = paint.strokeWidth / 2f + size * 4f / 466f
-            val rect = RectF(
-                width / 2f - size / 2f + inset,
-                height / 2f - size / 2f + inset,
-                width / 2f + size / 2f - inset,
-                height / 2f + size / 2f - inset,
-            )
-            val radius = size * CORNER_RATIO
-            canvas.drawRoundRect(rect, radius, radius, paint)
-            if (hangupSeconds > 0) {
-                // 無音終了までの残りは枠の上辺から時計回りに重ねる
-                paint.color = Color.rgb(243, 156, 18)
-                val path = Path().apply {
-                    addRoundRect(rect, radius, radius, Path.Direction.CW)
-                }
-                val measure = android.graphics.PathMeasure(path, false)
-                val segment = Path()
-                measure.getSegment(
-                    0f, measure.length * hangupSeconds / 5f, segment, true)
-                canvas.drawPath(segment, paint)
-            }
-        }
-    }
 
     /**
      * 転倒エフェクト (3.2案A)。顔には重ねず、頭上の星・汗・衝撃線だけ。

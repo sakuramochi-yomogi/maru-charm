@@ -240,6 +240,10 @@ class RoundCharmActivity : Activity() {
     private var fallCount = 0
     private var lastMotionFrameAtMs = 0L
     private var motionDiag = "まだ動いてないよ"
+    // 6.14: スプリング反応の開始時刻と、省電力フレーム間隔の現在値
+    private var springStartedAtMs = 0L
+    private var frameIntervalMs = 16L
+    private var lastWakeTiltX = 0f
 
     /**
      * 5.3: 撫で・引っ張りの検出。タップ自体は止めずに観察だけし、
@@ -248,6 +252,9 @@ class RoundCharmActivity : Activity() {
      * カメラ/写真画面では無効。
      */
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        // 6.14: 省電力で間引いていてもタッチで即座に通常頻度へ戻す
+        if (event.actionMasked == MotionEvent.ACTION_DOWN ||
+            event.actionMasked == MotionEvent.ACTION_MOVE) wakeMotionFrame()
         if (CharmRuntime.petTouchEnabled(this) &&
             cameraMode == CameraMode.OFF &&
             !CharmRuntime.photoBusy && !CharmRuntime.photoFailed &&
@@ -742,6 +749,7 @@ class RoundCharmActivity : Activity() {
                     vibrateShort()
                     stopTts()
                     closePhotoUi()
+                    triggerSpring()
                     CharmRuntime.ensureConnected(this, force = true)
                     LinkForegroundService.toggleCall(this)
                 }
@@ -776,6 +784,7 @@ class RoundCharmActivity : Activity() {
                 else -> {
                     // 中央タップで通話開始/終了 (待機・聴取中は終了)
                     vibrateShort()
+                    if (!CharmRuntime.inCall) triggerSpring()
                     CharmRuntime.ensureConnected(this, force = true)
                     LinkForegroundService.toggleCall(this)
                 }
@@ -817,6 +826,9 @@ class RoundCharmActivity : Activity() {
         ringView.state = CharmRuntime.connState
         ringView.callPhase = CharmRuntime.callPhase
         ringView.hangupSeconds = CharmRuntime.hangupSeconds
+        // 6.14: リングの状態連動アニメーション用
+        ringView.motionEnabled = CharmRuntime.motionEnabled(this)
+        ringView.micLevel = CharmRuntime.micLevel
         ringView.invalidate()
         if (::subtitleView.isInitialized) {
             // 1.8: 自分の発話 (購読イベント) とMuse返答を両方下部ピルへ。
@@ -997,6 +1009,8 @@ class RoundCharmActivity : Activity() {
                 }, 350)
             }
         }
+        // 6.14: 通話開始の瞬間に弾む (ウェイク検出・タップ・音声いずれも)
+        if (!wasInCall && inCallNow) triggerSpring()
         wasInCall = inCallNow
     }
 
@@ -2599,6 +2613,11 @@ class RoundCharmActivity : Activity() {
             val (dispGravityX, dispGravityY) =
                 toDisplayVector(gravityX, gravityY)
             tiltX = dispGravityX; tiltY = dispGravityY; tiltZ = gravityZ
+            // 6.14: 傾きが変わったら省電力間引きから即復帰
+            if (kotlin.math.abs(tiltX - lastWakeTiltX) > 0.35f) {
+                lastWakeTiltX = tiltX
+                wakeMotionFrame()
+            }
             val (dispLinearX, dispLinearY) = toDisplayVector(linearX, linearY)
             val shake = kotlin.math.sqrt(
                 dispLinearX * dispLinearX + dispLinearY * dispLinearY +
@@ -2613,6 +2632,7 @@ class RoundCharmActivity : Activity() {
                 !photoUi && now - fallStartedAtMs > 2600) {
                 fallStartedAtMs = now
                 fallCount++
+                wakeMotionFrame()
                 fallDirection = when {
                     kotlin.math.abs(dispLinearX) > 3f ->
                         if (dispLinearX > 0) 1f else -1f
@@ -2641,9 +2661,28 @@ class RoundCharmActivity : Activity() {
     private val motionFrame = object : Runnable {
         override fun run() {
             if (!motionFrameRunning) return
-            stepMotion()
-            mainHandler.postDelayed(this, 16)
+            // 6.14: 動きが無いときは間隔を落として省電力にする。
+            // センサー変化・タッチ・通話開始で wakeMotionFrame() が
+            // 即座に通常頻度へ戻すので反応は遅れない。
+            frameIntervalMs = stepMotion()
+            mainHandler.postDelayed(this, frameIntervalMs)
         }
+    }
+
+    /** 省電力間引き中でも次のフレームをすぐ回す。 */
+    private fun wakeMotionFrame() {
+        if (!motionFrameRunning) return
+        if (frameIntervalMs <= 16L) return
+        frameIntervalMs = 16L
+        mainHandler.removeCallbacks(motionFrame)
+        mainHandler.post(motionFrame)
+    }
+
+    /** 6.14: スプリング反応を開始する (動き設定OFFでは何もしない)。 */
+    private fun triggerSpring() {
+        if (!CharmRuntime.motionEnabled(this)) return
+        springStartedAtMs = System.currentTimeMillis()
+        wakeMotionFrame()
     }
 
     /** 丸画面表示中かつ設定ONのときだけセンサーとアニメーションを回す。 */
@@ -2680,6 +2719,7 @@ class RoundCharmActivity : Activity() {
     private fun resetMotionTransform() {
         motionPosX = 0f; motionVelX = 0f; bounceAmp = 0f
         fallStartedAtMs = 0L
+        springStartedAtMs = 0L
         if (::avatarContainer.isInitialized) {
             avatarContainer.translationX = 0f
             avatarContainer.translationY = 0f
@@ -2692,8 +2732,9 @@ class RoundCharmActivity : Activity() {
         if (::petEffectView.isInitialized) petEffectView.clear()
     }
 
-    private fun stepMotion() {
-        if (!::avatarContainer.isInitialized) return
+    /** 1フレーム進め、次フレームまでの間隔(ms)を返す (6.14省電力)。 */
+    private fun stepMotion(): Long {
+        if (!::avatarContainer.isInitialized) return 500L
         val now = System.currentTimeMillis()
         val dt = ((now - lastMotionFrameAtMs) / 1000f).coerceIn(0.008f, 0.05f)
         lastMotionFrameAtMs = now
@@ -2790,8 +2831,20 @@ class RoundCharmActivity : Activity() {
             petTracker.pullY * petFactor +
             petTracker.hopY(now, scale) * petFactor
         avatarContainer.rotation = rotation + pullTilt
-        avatarContainer.scaleX = petStretch
-        avatarContainer.scaleY = squashY * (2f - petStretch).coerceAtLeast(0.9f)
+        // 6.14: スプリング反応と静止画呼吸を既存モーションへ合成する。
+        // 呼吸は静止画が見えているときだけ (動画再生中は二重になる)。
+        val motionOn = CharmRuntime.motionEnabled(this)
+        val spring = if (motionOn && !photoUi)
+            SpringMotion.scale(springStartedAtMs, now) else 1f
+        val stillShowing = ::stillView.isInitialized &&
+            stillView.visibility == View.VISIBLE && !playerPrepared
+        val breathX = if (motionOn && stillShowing && !photoUi)
+            SpringMotion.breathScaleX(now) else 1f
+        val breathY = if (motionOn && stillShowing && !photoUi)
+            SpringMotion.breathScaleY(now) else 1f
+        avatarContainer.scaleX = petStretch * spring * breathX
+        avatarContainer.scaleY = squashY *
+            (2f - petStretch).coerceAtLeast(0.9f) * spring * breathY
         // 3.2: 転倒エフェクトは倒れている間だけ。倒れるにつれて現れ、
         // 起き上がるにつれて消える。設定OFF・写真UI中は出さない。
         // 頭上・接地の基準点だけをアバターと同じ変換 (回転の中心=
@@ -2847,7 +2900,23 @@ class RoundCharmActivity : Activity() {
             " 転倒エフェクト=${if (CharmRuntime.fallEffectEnabled(this)) "ON" else "OFF"}" +
             " 撫で=${if (CharmRuntime.petTouchEnabled(this)) "ON" else "OFF"}" +
             "(${petTracker.petCount}回/引っ張り${petTracker.pullCount}回)" +
-            " 表示回転=${display?.rotation}"
+            " 表示回転=${display?.rotation}" +
+            " フレーム=${frameIntervalMs}ms" +
+            if (frameIntervalMs > 16L) "(省電力)" else ""
+        // 6.14: 何か動いている間は通常頻度、静止画呼吸だけなら
+        // 低頻度、それ以外は大きく間引く。復帰は wakeMotionFrame()。
+        val petActive = petTracker.consumed ||
+            kotlin.math.abs(petTracker.pullX) > 0.5f ||
+            kotlin.math.abs(petTracker.pullY) > 0.5f ||
+            petTracker.hopY(now, scale) != 0f
+        val moving = kotlin.math.abs(targetX - motionPosX) > 0.6f ||
+            bounceAmp > 0.03f || fallT < 1f || petActive ||
+            SpringMotion.active(springStartedAtMs, now)
+        return when {
+            moving -> 16L
+            motionOn && stillShowing && !photoUi -> 100L
+            else -> 500L
+        }
     }
 
     private val faceDownListener = object : SensorEventListener {
@@ -3160,46 +3229,4 @@ class RoundCharmActivity : Activity() {
         }
     }
 
-    /** 外周ステータスリング。接続状態で色が変わる。 */
-    private class StatusRingView(context: android.content.Context) : View(context) {
-        var state: CharmRuntime.ConnState = CharmRuntime.ConnState.DISCONNECTED
-        var callPhase: CharmRuntime.CallPhase = CharmRuntime.CallPhase.IDLE
-        var hangupSeconds: Int = 0
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            style = Paint.Style.STROKE
-        }
-
-        override fun onDraw(canvas: Canvas) {
-            paint.color = when (callPhase) {
-                CharmRuntime.CallPhase.CONNECTING -> Color.rgb(52, 152, 219)
-                CharmRuntime.CallPhase.LISTENING -> Color.rgb(0, 206, 201)
-                CharmRuntime.CallPhase.THINKING -> Color.rgb(155, 89, 182)
-                CharmRuntime.CallPhase.SPEAKING -> Color.rgb(46, 204, 113)
-                CharmRuntime.CallPhase.IDLE -> when (state) {
-                CharmRuntime.ConnState.CONNECTED -> Color.rgb(46, 204, 113)   // エメラルド
-                CharmRuntime.ConnState.CONNECTING -> Color.rgb(52, 152, 219)  // スカイブルー
-                CharmRuntime.ConnState.DISCONNECTED -> Color.rgb(243, 156, 18) // アンバー
-                CharmRuntime.ConnState.ERROR -> Color.rgb(231, 76, 60)        // 赤
-                CharmRuntime.ConnState.UNPAIRED -> Color.GRAY
-                CharmRuntime.ConnState.STOPPED -> Color.DKGRAY
-                }
-            }
-            val size = minOf(width, height).toFloat()
-            // 466px基準で比例させる(windowサイズが変わっても見た目を保つ)
-            paint.strokeWidth = size * 10f / 466f
-            val inset = size * 8f / 466f
-            val rect = RectF(
-                width / 2f - size / 2f + inset,
-                height / 2f - size / 2f + inset,
-                width / 2f + size / 2f - inset,
-                height / 2f + size / 2f - inset,
-            )
-            canvas.drawArc(rect, -90f, 360f, false, paint)
-            if (hangupSeconds > 0) {
-                // 無音カウントダウン: アンバーで残量を描く
-                paint.color = Color.rgb(243, 156, 18)
-                canvas.drawArc(rect, -90f, 360f * hangupSeconds / 5f, false, paint)
-            }
-        }
-    }
 }
