@@ -662,6 +662,31 @@ class MainActivity : Activity() {
             toast("動きの強さを「${CharmRuntime.motionStrengthLabel(this)}」にしたよ")
         })
 
+        root.addView(label("音楽中の姿", 18f))
+        root.addView(
+            label(
+                "音楽の再生中、通話していない待機画面ではヘッドホン姿の動画を出すよ。" +
+                    "公式の音楽用動画が届けばそちらを優先して、無いときは同梱の" +
+                    "ローカル動画を使うよ。自動では今のアバターの色から" +
+                    "ブラッキー/ニンフィアを判定するよ。",
+                14f,
+            )
+        )
+        val musicClipLabel = label("", 14f)
+        fun refreshMusicClip() {
+            musicClipLabel.text =
+                "いま: ${CharmRuntime.localMusicModeLabel(this)}" +
+                    " / 出所=${CharmRuntime.musicClip(this).source}"
+        }
+        refreshMusicClip()
+        root.addView(musicClipLabel)
+        root.addView(button("音楽中の姿を切り替える（自動 → ブラッキー → ニンフィア → 使わない）") {
+            val next = (CharmRuntime.localMusicMode(this) + 1) % 4
+            CharmRuntime.setLocalMusicMode(this, next)
+            refreshMusicClip()
+            toast("音楽中の姿を「${CharmRuntime.localMusicModeLabel(this)}」にしたよ")
+        })
+
         root.addView(label("1. SDKトークン", 18f))
         root.addView(
             label(
@@ -782,7 +807,7 @@ class MainActivity : Activity() {
                 appendLine("アバター: ${CharmRuntime.avatarStatus}" +
                     " / 通話: ${CharmRuntime.callPhase} ${CharmRuntime.callStatus}" +
                     " / 音の優先権: ${CharmRuntime.callAudioFocusDiag}")
-                appendLine(CharmRuntime.extraAvatarDiag())
+                appendLine(CharmRuntime.extraAvatarDiag(this@MainActivity))
                 if (detailed) {
                     appendLine("写真送信: ${CharmRuntime.photoDiag}" +
                         " / 字幕購読: ${CharmRuntime.subtitleDiag}")

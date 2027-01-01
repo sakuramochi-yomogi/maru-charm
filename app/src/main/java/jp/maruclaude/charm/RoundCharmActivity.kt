@@ -1132,13 +1132,13 @@ class RoundCharmActivity : Activity() {
                 if (assets.workingClip?.isFile == true) "作業" to assets.workingClip
                 else "待機" to assets.idleClip
             else -> {
-                // 6.9: 通話外の待機中、音楽再生中なら playing_music
-                // (ヘッドホン姿) を優先する。取得できていない場合は従来通り。
-                val music = CharmRuntime.extraAvatarClips["playing_music"]
-                    ?.takeIf { it.isFile }
-                if (music != null && !CharmRuntime.inCall &&
+                // 6.9/6.12: 通話外の待機中、音楽再生中ならヘッドホン姿を
+                // 優先する。公式 playing_music があれば公式、無ければ
+                // ローカル動画 (今のアバターに合わせて自動/手動選択)。
+                val music = if (!CharmRuntime.inCall &&
                     CharmCommands.isMusicPlaying(this)
-                ) "音楽" to music
+                ) CharmRuntime.musicClip(this).file else null
+                if (music != null) "音楽" to music
                 else "待機" to assets.idleClip
             }
         }
@@ -1548,7 +1548,7 @@ class RoundCharmActivity : Activity() {
                 appendLine("再接続キック: ${CharmRuntime.reconnectInfo}")
                 appendLine("接続遷移: ${CharmRuntime.connDiag()}")
                 appendLine("アバター: ${CharmRuntime.avatarStatus}")
-                appendLine(CharmRuntime.extraAvatarDiag())
+                appendLine(CharmRuntime.extraAvatarDiag(this@RoundCharmActivity))
                 appendLine("通話: ${CharmRuntime.callPhase} / ${CharmRuntime.callStatus}" +
                     " / 音の優先権: ${CharmRuntime.callAudioFocusDiag}")
                 appendLine("通話モード: ${if (CharmRuntime.videoModeEnabled(this@RoundCharmActivity)) "動画" else "音声"}" +

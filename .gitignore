@@ -9,3 +9,7 @@ app/build/
 app/src/main/assets/model-ja/
 deps/vosk-android-*.aar
 deps/jna-*.aar
+
+# 6.12 音楽再生中のローカル動画 (個人アバター姿のため公開しない。
+# Release APKにだけ含める。動画なしでもビルド・動作する)
+app/src/main/assets/local-music/

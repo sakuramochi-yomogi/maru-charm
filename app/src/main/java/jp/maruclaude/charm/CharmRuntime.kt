@@ -5,6 +5,8 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.BitmapFactory
+import android.graphics.Color
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
@@ -885,8 +887,140 @@ object CharmRuntime {
         notifyListeners()
     }
 
+    // --- 6.12 音楽再生中のローカル動画 ---
+    // 公式 playing_music は申告 (6.11) でも生成されなかったため、
+    // 生成済みの個人アバター動画2本 (ブラッキー/ニンフィア) を
+    // assets/local-music/ に同梱し、公式が無いときだけ使う。
+    // 個人アバター姿のため公開リポジトリには動画を入れない。
+    // 動画なしビルド (GitHub Actions製など) では asset が開けず、
+    // ローカル動画なしとして従来通り待機表示になる。
+    // 設定: 0=自動 (静止画の色で判定) / 1=ブラッキー / 2=ニンフィア / 3=使わない
+    fun localMusicMode(context: Context): Int =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getInt(KEY_LOCAL_MUSIC_MODE, 0).coerceIn(0, 3)
+
+    fun setLocalMusicMode(context: Context, mode: Int) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putInt(KEY_LOCAL_MUSIC_MODE, mode.coerceIn(0, 3)).apply()
+        notifyListeners()
+    }
+
+    fun localMusicModeLabel(context: Context): String =
+        when (localMusicMode(context)) {
+            1 -> "ブラッキー"; 2 -> "ニンフィア"; 3 -> "使わない"; else -> "自動"
+        }
+
+    /** 音楽用動画の選択結果。source は診断用の短い出所表示。 */
+    data class MusicClipChoice(val file: File?, val source: String)
+
+    /**
+     * 音楽再生中に表示する動画を選ぶ。公式 playing_music が
+     * 取得できていれば常に公式を優先し、無い場合だけ
+     * ローカル動画 (設定と静止画判定による) を使う。
+     */
+    fun musicClip(context: Context): MusicClipChoice {
+        extraAvatarClips["playing_music"]?.takeIf { it.isFile }?.let {
+            return MusicClipChoice(it, "公式")
+        }
+        val mode = localMusicMode(context)
+        if (mode == 3) return MusicClipChoice(null, "なし (設定: 使わない)")
+        val (kind, judgement) = when (mode) {
+            1 -> "umbreon" to "設定: ブラッキー"
+            2 -> "sylveon" to "設定: ニンフィア"
+            else -> {
+                val detected = detectAvatarKind()
+                if (detected == null) {
+                    // 姿が合わない動画を出すより待機表示の方がよい
+                    return MusicClipChoice(null, "なし (自動判定: 曖昧)")
+                }
+                detected to "自動判定: " +
+                    if (detected == "umbreon") "ブラッキー" else "ニンフィア"
+            }
+        }
+        val file = extractLocalMusicClip(context, kind)
+            ?: return MusicClipChoice(null, "なし (ローカル動画なし / $judgement)")
+        val label = if (kind == "umbreon") "ブラッキー" else "ニンフィア"
+        return MusicClipChoice(file, "ローカル・$label ($judgement)")
+    }
+
+    @Volatile private var detectedKindKey: String? = null
+    @Volatile private var detectedKind: String? = null
+
+    /**
+     * 今のアバター静止画の色から姿を判定する。
+     * 白背景を除いた画素のうち、ピンク系が多ければニンフィア、
+     * 黒系が多ければブラッキー。実測 (128px縮小) では
+     * ニンフィア: ピンク27.5%/黒0.3%、ブラッキー: ピンク0%/黒57.7%
+     * と十分に離れているため、しきい値は保守的に置く。
+     * どちらとも言えなければ null (表示しない)。
+     */
+    private fun detectAvatarKind(): String? {
+        val still = avatarAssets.stillFile?.takeIf { it.isFile } ?: return null
+        val key = "${still.absolutePath}:${still.lastModified()}:${still.length()}"
+        if (key == detectedKindKey) return detectedKind
+        val result = runCatching {
+            val opts = BitmapFactory.Options().apply { inSampleSize = 8 }
+            val bmp = BitmapFactory.decodeFile(still.absolutePath, opts)
+                ?: return@runCatching null
+            try {
+                var pink = 0; var dark = 0; var nonWhite = 0
+                var y = 0
+                while (y < bmp.height) {
+                    var x = 0
+                    while (x < bmp.width) {
+                        val px = bmp.getPixel(x, y)
+                        val r = Color.red(px); val g = Color.green(px)
+                        val b = Color.blue(px)
+                        if (!(r > 240 && g > 240 && b > 240)) {
+                            nonWhite++
+                            if (r > 150 && r > g + 30 && b > g + 10) pink++
+                            val lum = (r * 299 + g * 587 + b * 114) / 1000
+                            if (lum < 70) dark++
+                        }
+                        x += 2
+                    }
+                    y += 2
+                }
+                if (nonWhite == 0) return@runCatching null
+                val pinkRatio = pink.toFloat() / nonWhite
+                val darkRatio = dark.toFloat() / nonWhite
+                when {
+                    pinkRatio > 0.15f && pinkRatio > darkRatio * 3 -> "sylveon"
+                    darkRatio > 0.20f && darkRatio > pinkRatio * 3 -> "umbreon"
+                    else -> null
+                }
+            } finally {
+                bmp.recycle()
+            }
+        }.getOrNull()
+        detectedKindKey = key
+        detectedKind = result
+        return result
+    }
+
+    /** assets のローカル動画を再生用ファイルへ展開する (無ければ null)。 */
+    private fun extractLocalMusicClip(context: Context, kind: String): File? =
+        runCatching {
+            val assetName = "local-music/playing-music-$kind.mp4"
+            val app = context.applicationContext
+            val assetLength = app.assets.openFd(assetName).use { it.length }
+            val dir = File(app.filesDir, "local-music").apply { mkdirs() }
+            val out = File(dir, "playing-music-$kind.mp4")
+            if (!out.isFile || out.length() != assetLength) {
+                val tmp = File(dir, "playing-music-$kind.mp4.tmp")
+                app.assets.open(assetName).use { input ->
+                    tmp.outputStream().use { input.copyTo(it) }
+                }
+                if (!tmp.renameTo(out)) {
+                    tmp.copyTo(out, overwrite = true)
+                    tmp.delete()
+                }
+            }
+            out.takeIf { it.isFile && it.length() == assetLength }
+        }.getOrNull()
+
     /** 診断用の種類一覧1行 (キー名のみ、長すぎる場合は省略)。 */
-    fun extraAvatarDiag(): String {
+    fun extraAvatarDiag(context: Context): String {
         fun fmt(items: List<String>): String {
             if (items.isEmpty()) return "なし"
             val joined = items.joinToString(", ")
@@ -911,7 +1045,8 @@ object CharmRuntime {
         val unavail = if (extraAvatarUnavailable.isEmpty()) ""
             else " / 未取得: " + fmt(extraAvatarUnavailable)
         return base + still + unavail +
-            "\n申告capabilities: " + declaredCapabilities.joinToString(", ")
+            "\n申告capabilities: " + declaredCapabilities.joinToString(", ") +
+            "\n音楽用動画: " + musicClip(context).source
     }
     @Volatile var gadgetService: GadgetService? = null
     /** 直近の再接続キックの理由 (診断用。本文・トークンは含めない)。 */
@@ -1123,6 +1258,7 @@ object CharmRuntime {
     private const val KEY_PET_TOUCH_ENABLED = "avatar_pet_touch_enabled"
     private const val KEY_LOCAL_VOICE_ENABLED = "local_voice_commands_enabled"
     private const val KEY_L_STAND_ENABLED = "l_stand_mode_enabled"
+    private const val KEY_LOCAL_MUSIC_MODE = "local_music_clip_mode"
     private const val KEY_CHAT_ACTIVE = "chat_active_id"
     private const val KEY_CHAT_SLOTS = "chat_slots"
 }

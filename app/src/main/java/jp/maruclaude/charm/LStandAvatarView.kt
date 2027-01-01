@@ -753,7 +753,15 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
             CharmRuntime.CallPhase.THINKING, CharmRuntime.CallPhase.SPEAKING ->
                 if (assets.workingClip?.isFile == true) "作業" to assets.workingClip
                 else "待機" to assets.idleClip
-            else -> "待機" to assets.idleClip
+            else -> {
+                // 6.12: L字でも音楽再生中はヘッドホン姿 (公式優先、
+                // 無ければローカル動画)。丸画面と同じ選択を使う。
+                val music = if (!CharmRuntime.inCall &&
+                    CharmCommands.isMusicPlaying(context)
+                ) CharmRuntime.musicClip(context).file else null
+                if (music != null) "音楽" to music
+                else "待機" to assets.idleClip
+            }
         }
         val clip = clipFile?.takeIf { it.isFile }
         val still = assets.stillFile?.takeIf { it.isFile }
