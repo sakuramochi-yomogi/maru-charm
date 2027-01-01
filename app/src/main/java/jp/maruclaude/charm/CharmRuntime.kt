@@ -7,6 +7,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.media.AudioManager
 import android.os.BatteryManager
 import android.os.PowerManager
 import android.os.SystemClock
@@ -937,8 +938,10 @@ object CharmRuntime {
                     if (detected == "umbreon") "ブラッキー" else "ニンフィア"
             }
         }
-        val file = extractLocalMusicClip(context, kind)
-            ?: return MusicClipChoice(null, "なし (ローカル動画なし / $judgement)")
+        val (file, failReason) = extractLocalMusicClip(context, kind)
+        if (file == null) {
+            return MusicClipChoice(null, "なし ($failReason / $judgement)")
+        }
         val label = if (kind == "umbreon") "ブラッキー" else "ニンフィア"
         return MusicClipChoice(file, "ローカル・$label ($judgement)")
     }
@@ -998,26 +1001,78 @@ object CharmRuntime {
         return result
     }
 
-    /** assets のローカル動画を再生用ファイルへ展開する (無ければ null)。 */
-    private fun extractLocalMusicClip(context: Context, kind: String): File? =
+    /**
+     * assets のローカル動画を再生用ファイルへ展開する。
+     * 6.13: 圧縮された asset では openFd() が使えず (6.12 の不具合)、
+     * assets.open() のストリームコピーで展開する。キャッシュは
+     * 版番号+長さを記録したメタと照合し、壊れていれば再展開する。
+     * @return ファイルと、失敗時の短い理由 (成功時は空文字)
+     */
+    private fun extractLocalMusicClip(
+        context: Context,
+        kind: String,
+    ): Pair<File?, String> {
+        val assetName = "local-music/playing-music-$kind.mp4"
+        val app = context.applicationContext
+        val dir = File(app.filesDir, "local-music").apply { mkdirs() }
+        val out = File(dir, "playing-music-$kind.mp4")
+        val meta = File(dir, "playing-music-$kind.meta")
+        val version = appVersion(app)
+        // 展開済みキャッシュが今の版のもので長さも合えば再利用する
         runCatching {
-            val assetName = "local-music/playing-music-$kind.mp4"
-            val app = context.applicationContext
-            val assetLength = app.assets.openFd(assetName).use { it.length }
-            val dir = File(app.filesDir, "local-music").apply { mkdirs() }
-            val out = File(dir, "playing-music-$kind.mp4")
-            if (!out.isFile || out.length() != assetLength) {
-                val tmp = File(dir, "playing-music-$kind.mp4.tmp")
-                app.assets.open(assetName).use { input ->
-                    tmp.outputStream().use { input.copyTo(it) }
-                }
-                if (!tmp.renameTo(out)) {
-                    tmp.copyTo(out, overwrite = true)
-                    tmp.delete()
+            val recorded = meta.readText().trim().split(":")
+            if (recorded.size == 2 && recorded[0] == version &&
+                out.isFile && out.length() > 0 &&
+                out.length() == recorded[1].toLong()
+            ) return out to ""
+        }
+        return runCatching {
+            val tmp = File(dir, "playing-music-$kind.mp4.tmp")
+            var copied = 0L
+            app.assets.open(assetName).use { input ->
+                tmp.outputStream().use { output ->
+                    val buf = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        output.write(buf, 0, n)
+                        copied += n
+                    }
                 }
             }
-            out.takeIf { it.isFile && it.length() == assetLength }
-        }.getOrNull()
+            check(copied > 0 && tmp.length() == copied) { "展開サイズ不一致" }
+            // MP4 の ftyp ボックスがあるかだけ軽く確認する
+            val head = ByteArray(8)
+            tmp.inputStream().use { it.read(head) }
+            check(String(head, 4, 4, Charsets.US_ASCII) == "ftyp") {
+                "動画形式でない"
+            }
+            if (!tmp.renameTo(out)) {
+                tmp.copyTo(out, overwrite = true)
+                tmp.delete()
+            }
+            meta.writeText("$version:${out.length()}")
+            out to ""
+        }.getOrElse { e ->
+            val reason = if (e is java.io.FileNotFoundException) {
+                "ローカル動画なし"
+            } else {
+                "展開失敗 (${e.javaClass.simpleName})"
+            }
+            null to reason
+        }
+    }
+
+    /** 音量の診断1行 (音楽/通話の現在値。個人情報なし)。 */
+    fun volumeDiag(context: Context): String = runCatching {
+        val am = context.applicationContext
+            .getSystemService(AudioManager::class.java)
+        fun fmt(stream: Int): String =
+            "${am.getStreamVolume(stream)}/${am.getStreamMaxVolume(stream)}"
+        "音量: 音楽 ${fmt(AudioManager.STREAM_MUSIC)}" +
+            " / 通話 ${fmt(AudioManager.STREAM_VOICE_CALL)}" +
+            " / 声ゲイン +7dB (6.13)"
+    }.getOrDefault("音量: 不明")
 
     /** 診断用の種類一覧1行 (キー名のみ、長すぎる場合は省略)。 */
     fun extraAvatarDiag(context: Context): String {
@@ -1046,7 +1101,8 @@ object CharmRuntime {
             else " / 未取得: " + fmt(extraAvatarUnavailable)
         return base + still + unavail +
             "\n申告capabilities: " + declaredCapabilities.joinToString(", ") +
-            "\n音楽用動画: " + musicClip(context).source
+            "\n音楽用動画: " + musicClip(context).source +
+            "\n" + volumeDiag(context)
     }
     @Volatile var gadgetService: GadgetService? = null
     /** 直近の再接続キックの理由 (診断用。本文・トークンは含めない)。 */

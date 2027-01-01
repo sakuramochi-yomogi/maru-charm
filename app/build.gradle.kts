@@ -17,8 +17,8 @@ android {
         applicationId = "jp.maruclaude.charm"
         minSdk = 33
         targetSdk = 35
-        versionCode = 72
-        versionName = "6.12"
+        versionCode = 73
+        versionName = "6.13"
 
         // 5.2: Vosk のネイティブライブラリは arm 系だけ入れる
         ndk {
@@ -45,6 +45,12 @@ android {
         }
     }
 
+
+    // 6.13: 同梱動画は圧縮しない (openFd不可・展開失敗の再発防止。
+    // 展開側もストリームコピーにして二重に安全側へ倒す)
+    androidResources {
+        noCompress += "mp4"
+    }
 
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

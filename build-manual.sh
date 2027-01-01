@@ -35,7 +35,7 @@ sed "s|<manifest |<manifest package=\"$PKG\" |" \
   --manifest "$WORK/AndroidManifest.xml" \
   --java "$WORK/gen" \
   --min-sdk-version 33 --target-sdk-version 35 \
-  --version-code 72 --version-name 6.12 \
+  --version-code 73 --version-name 6.13 \
   "$WORK/res.zip"
 
 echo "[3/7] AAR展開 (core + media-rtc + vosk + jna)"
@@ -105,7 +105,11 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
             for name in files:
                 full = os.path.join(root, name)
                 arc = os.path.join("assets", os.path.relpath(full, assets_dir))
-                z.write(full, arc)
+                # 6.13: mp4 は無圧縮で入れる (圧縮assetはopenFd不可)
+                if name.endswith(".mp4"):
+                    z.write(full, arc, compress_type=zipfile.ZIP_STORED)
+                else:
+                    z.write(full, arc)
     # ネイティブライブラリ(libmuse_opus.so等)。無圧縮で入れる。
     # vosk/jna は arm64-v8a / armeabi-v7a だけ入れる (x86系は不要)
     for aar in ("aar-core", "aar-media", "aar-vosk", "aar-jna"):

@@ -15,6 +15,7 @@ import jp.nuits.muse.protocol.LiveReplies
 import jp.nuits.muse.protocol.LiveUsers
 import jp.nuits.muse.protocol.subscribeChat
 import jp.nuits.muse.protocol.RealtimeCall
+import jp.nuits.muse.protocol.VoicePcmSink
 import jp.nuits.muse.protocol.RealtimeVoiceCall
 import jp.nuits.muse.protocol.VoiceCallEvent
 import jp.nuits.muse.protocol.withCallSession
@@ -137,7 +138,12 @@ class CallController(
                     }
                     mic = AndroidMic24kCapture()
                     track = AndroidPcm24kTrack()
-                    realtimeCall.run(mic!!, track!!)
+                    // 6.13: 音楽 (まるチューブ等) に対して声が小さく、
+                    // 毎回音量調整が必要だったため、再生PCMにゲインを
+                    // かけて釣り合わせる。端末の音量自体は書き換えない
+                    // ので、通話中の音量キー調整も通話後の音楽音量も
+                    // 従来通り。ソフトクリップで割れを防ぐ。
+                    realtimeCall.run(mic!!, GainPcmSink(track!!))
                 }
                 CharmRuntime.setCall(CharmRuntime.CallPhase.IDLE, "通話を終わったよ")
             } catch (e: CancellationException) {
@@ -429,5 +435,41 @@ class CallController(
 
     private fun sanitize(raw: String): String = buildString(raw.length) {
         for (ch in raw) if (ch == '\n' || ch == '\t' || ch.code >= 0x20) append(ch)
+    }
+}
+
+/**
+ * 6.13: 通話の声を大きくする再生ラッパー。
+ * 音楽はラウドネス正規化で大きく、通話PCMは素のままだと小さい。
+ * +7dB (約2.2倍) をかけ、tanh のソフトクリップで
+ * 大きい部分だけ滑らかに抑えて音割れを防ぐ。
+ * 端末のストリーム音量は触らないため、音量キーの効き方や
+ * 通話後に音楽へ戻ったときの音量は変わらない。
+ */
+private class GainPcmSink(
+    private val inner: AndroidPcm24kTrack,
+) : VoicePcmSink {
+    override val queueCapacityBytes: Int get() = inner.queueCapacityBytes
+    override val queuedBytes: Int get() = inner.queuedBytes
+    override val outputLatencyMs: Long get() = inner.outputLatencyMs
+
+    override fun writePcm(pcm: ByteArray): Int {
+        val out = ByteArray(pcm.size)
+        var i = 0
+        while (i + 1 < pcm.size) {
+            val sample = (pcm[i].toInt() and 0xFF) or (pcm[i + 1].toInt() shl 8)
+            val boosted = kotlin.math.tanh(sample * GAIN / 32768.0) * 32767.0
+            val v = boosted.toInt().coerceIn(-32768, 32767)
+            out[i] = (v and 0xFF).toByte()
+            out[i + 1] = ((v shr 8) and 0xFF).toByte()
+            i += 2
+        }
+        return inner.writePcm(out)
+    }
+
+    override fun flushPcm(): Int = inner.flushPcm()
+
+    companion object {
+        private const val GAIN = 2.2
     }
 }
