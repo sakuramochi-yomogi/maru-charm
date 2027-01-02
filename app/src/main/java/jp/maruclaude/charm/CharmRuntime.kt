@@ -896,9 +896,13 @@ object CharmRuntime {
     // 動画なしビルド (GitHub Actions製など) では asset が開けず、
     // ローカル動画なしとして従来通り待機表示になる。
     // 設定: 0=自動 (静止画の色で判定) / 1=ブラッキー / 2=ニンフィア / 3=使わない
+    // 6.14差し替え版: 個人アバター姿の動画が別の利用者へ勝手に出ないよう、
+    // 未設定時の既定は「使わない」(3)。保存済みの選択はそのまま優先する。
+    // 公式 playing_music は musicClip() で設定より先に確認するため、
+    // 既定が切でも公式動画が取得できれば従来通り表示する。
     fun localMusicMode(context: Context): Int =
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-            .getInt(KEY_LOCAL_MUSIC_MODE, 0).coerceIn(0, 3)
+            .getInt(KEY_LOCAL_MUSIC_MODE, 3).coerceIn(0, 3)
 
     fun setLocalMusicMode(context: Context, mode: Int) {
         context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
