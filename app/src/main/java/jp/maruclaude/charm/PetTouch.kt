@@ -191,6 +191,11 @@ class PetGestureTracker(
         return 1f + min(0.16f, mag / 520f)
     }
 
+    /** 6.15: 短いタップへの喜び跳ね (L字表示で使う)。 */
+    fun tapJoy() {
+        joyStartedAtMs = System.currentTimeMillis()
+    }
+
     fun reset() {
         tracking = false
         pulling = false

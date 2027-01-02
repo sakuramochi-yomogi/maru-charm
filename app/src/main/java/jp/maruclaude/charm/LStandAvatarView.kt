@@ -116,6 +116,10 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         isFocusable = false
     }
     private var lastPetVibrateAtMs = 0L
+    // 6.15: 短いタップ判定用 (指を置いた位置と時刻)
+    private var tapDownX = 0f
+    private var tapDownY = 0f
+    private var tapDownAtMs = 0L
     private val petTracker = PetGestureTracker(
         onPet = { x, y, first -> onPetStroke(x, y, first) },
         onPullRelease = { distance, dirX -> onPullReleased(distance, dirX) },
@@ -468,7 +472,16 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
     /**
      * 5.3: 撫で・引っ張りの検出 (丸画面と同じ判定)。
      * 下半分の操作ボタンはこのViewの外にあるので競合しない。
-     * カメラ中は無効。ジェスチャ成立時だけタッチを消費する。
+     * カメラ中は無効。
+     *
+     * 6.15: 以前はジェスチャ成立時だけタッチを消費していたため、
+     * ACTION_DOWN で false を返してしまい、なぞりの ACTION_MOVE が
+     * このViewへ二度と届かず、L字では撫で・引っ張りが一切
+     * 成立しなかった (丸画面は Activity の dispatchTouchEvent で
+     * 観察するため動いていた)。アバター面にはクリック処理が
+     * 無いので、検出中はジェスチャ全体を消費して MOVE/UP を
+     * 受け取る。短いタップ (ほぼ動かずすぐ離す) には喜び反応を
+     * 返す。通話開始/終了は下半分のボタンのままで変えない。
      */
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // 6.14: 省電力で間引いていてもタッチで即復帰
@@ -479,7 +492,24 @@ class LStandAvatarView(context: Context) : FrameLayout(context) {
         }
         val unit = (circleSize.takeIf { it > 0 } ?: 466).toFloat() / 466f
         petTracker.onTouch(event, unit)
-        return petTracker.consumed || super.onTouchEvent(event)
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                tapDownX = event.x
+                tapDownY = event.y
+                tapDownAtMs = System.currentTimeMillis()
+            }
+            MotionEvent.ACTION_UP -> {
+                val movedPx = kotlin.math.hypot(
+                    event.x - tapDownX, event.y - tapDownY)
+                val heldMs = System.currentTimeMillis() - tapDownAtMs
+                if (!petTracker.consumed && heldMs <= 350 &&
+                    movedPx <= 28f * unit) {
+                    petTracker.tapJoy()
+                    onPetStroke(event.x, event.y, first = true)
+                }
+            }
+        }
+        return true
     }
 
     private fun petUnit(): Float =
